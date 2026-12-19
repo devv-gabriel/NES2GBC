@@ -334,3 +334,45 @@ fn split_de_rolagem_muda_scx_no_meio_do_quadro() {
     }
     assert!(viu_split, "SCX nunca virou 40; ultimo = {}", simulador.ler(0xff43));
 }
+
+#[test]
+fn espera_sprite0_e_sprite_escondido_nao_gera_hit() {
+    // Padrao classico de HUD fixo: esperar o hit do sprite 0 limpar e
+    // depois setar (BIT $2002 / BVS / BVC). Com sprite 0 em Y=20 o
+    // laco tem que completar a cada quadro e incrementar $10.
+    let montar = |y_sprite0: u8| {
+        montar_rom_nes(
+            &[
+                (0xc000, &[0x78, 0xd8, 0xa2, 0xff, 0x9a]),
+                // Sprite 0 em $0200: Y, tile=5, attr=0, X=30; DMA $4014=2
+                (0xc005, &[0xa9, y_sprite0, 0x8d, 0x00, 0x02, 0xa9, 5, 0x8d, 0x01, 0x02]),
+                (0xc00f, &[0xa9, 0x00, 0x8d, 0x02, 0x02, 0xa9, 30, 0x8d, 0x03, 0x02]),
+                (0xc019, &[0xa9, 0x02, 0x8d, 0x14, 0x40]),
+                // Mascara: BG + sprites ligados
+                (0xc01e, &[0xa9, 0x1e, 0x8d, 0x01, 0x20]),
+                (0xc023, &[0x2c, 0x02, 0x20, 0x70, 0xfb]), // espera hit limpar
+                (0xc028, &[0x2c, 0x02, 0x20, 0x50, 0xfb]), // espera hit setar
+                (0xc02d, &[0xe6, 0x10]),                   // INC $10
+                (0xc02f, &[0x4c, 0x23, 0xc0]),             // JMP $C023
+                (0xc040, &[0x40]),
+            ],
+            0xc040,
+            0xc000,
+            None,
+        )
+    };
+    let simulador = gerar_e_simular(&montar(20), 4_000_000);
+    assert!(
+        simulador.ler(0xc010) > 0,
+        "laco de espera do sprite 0 nunca completou"
+    );
+    // Sprite 0 escondido (Y=$FF, fora da tela): nenhum hit pode ser
+    // gerado, senao um jogo que so espera o hit limpar sai do laco na
+    // hora errada e um que espera setar avanca sem split nenhum.
+    let simulador = gerar_e_simular(&montar(0xff), 4_000_000);
+    assert_eq!(
+        simulador.ler(0xc010),
+        0,
+        "sprite 0 escondido gerou hit falso"
+    );
+}

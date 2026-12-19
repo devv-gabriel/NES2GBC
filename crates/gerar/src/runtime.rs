@@ -659,12 +659,19 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.rotulo("ler_ppu_estado");
     m.ld_a_mem(PPU_ESTADO);
     m.ld_r_r(REG_B, REG_A);
-    // Sprite 0 hit aproximado: renderizando e LY passou do topo do
-    // sprite 0. Jogos que esperam o bit exato por scanline precisam de
-    // ajuste por jogo (documentado); o laco de espera termina.
+    // Sprite 0 hit aproximado: BG e sprites ligados (os dois, como no
+    // hardware), sprite 0 dentro da tela e LY passou do topo dele.
+    // Y >= 239 e sprite escondido (o padrao $FF nao pode transbordar
+    // para 0 e gerar hit falso). Jogos que esperam o bit exato por
+    // scanline precisam de ajuste por jogo (documentado); o laco de
+    // espera termina.
     m.ld_a_mem(PPU_MASCARA);
     m.and_imm(0x18);
-    m.jp_cond_rotulo(COND_Z, "ler_ppu_estado_fim");
+    m.cp_imm(0x18);
+    m.jp_cond_rotulo(COND_NZ, "ler_ppu_estado_fim");
+    m.ld_a_mem(OAM_NES);
+    m.cp_imm(239);
+    m.jp_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
     m.ldh_a_imm(0x44);
     m.ld_r_r(REG_C, REG_A);
     m.ld_a_mem(OAM_NES);

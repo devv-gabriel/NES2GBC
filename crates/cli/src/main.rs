@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn uso() -> &'static str {
-    "nes2gbc 0.3.0 - recompilador estatico NES -> Game Boy Color\n\
+    "nes2gbc 0.3.1 - recompilador estatico NES -> Game Boy Color\n\
      \n\
      USO:\n\
      \x20 nes2gbc analisar <rom.nes> [--detalhes]\n\

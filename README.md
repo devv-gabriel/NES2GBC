@@ -9,7 +9,7 @@ O desenho completo está em [`docs/arquitetura.md`](docs/arquitetura.md).
 A interface principal é a **GUI Qt 6**: ROM de NES na entrada, ROM
 `.gbc` na saída.
 
-## Estado atual: 0.3 (M0–M4 para NROM, multi-banco; alvo: Antarctic Adventure)
+## Estado atual: 0.3.1 (M0–M4 para NROM, multi-banco; alvo: Antarctic Adventure)
 
 **Funciona hoje**
 
@@ -44,7 +44,7 @@ A interface principal é a **GUI Qt 6**: ROM de NES na entrada, ROM
   SCX/SCY na hora, relativo à base da cópia — HUD fixo + área rolando),
   atributos por tile, paletas NES →
   RGB555, OAM convertida (40 sprites) com DMA `$4014`, status/VBlank,
-  sprite 0 hit aproximado e joypad `$4016` completo.
+  sprite 0 hit aproximado (só com BG e sprites ligados e sprite dentro da tela; sprite escondido em Y=$FF não gera hit falso) e joypad `$4016` completo.
 - **Áudio parcial**: canais de pulso 1/2 mapeados de forma aproximada
   para CH1/CH2; registradores APU sombreados.
 - **GUI Qt 6**: entrada `.nes` (botão ou arrastar e soltar), saída
@@ -55,11 +55,11 @@ A interface principal é a **GUI Qt 6**: ROM de NES na entrada, ROM
   interrupções + LY) e testes de ponta a ponta que geram o `.gbc` de
   programas sintéticos, executam no simulador e conferem RAM, VRAM,
   OAM e contadores de quadro, incluindo código traduzido maior que um
-  banco com retorno pelo despachante, split de rolagem e um **teste
+  banco com retorno pelo despachante, split de rolagem, espera do sprite 0 (incluindo sprite escondido sem hit falso) e um **teste
   diferencial** que roda um programa pseudo-aleatório de 900 opcodes no
   interpretador de referência e no código traduzido e exige estado,
   flags e os 2 KiB de RAM idênticos byte a byte. Precisão aqui não é
-  negociável. Total atual: **53 testes**.
+  negociável. Total atual: **54 testes**.
 
 **Ainda não funciona / limites honestos**
 
