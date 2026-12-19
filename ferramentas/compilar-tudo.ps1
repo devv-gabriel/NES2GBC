@@ -62,7 +62,10 @@ function VersaoDoQt([string]$Caminho) {
     return [version]"0.0"
 }
 if (-not (QtValido $QtPrefixo)) {
-    $raizesQt = @("C:\Qt", "D:\Qt", (Join-Path $env:USERPROFILE "Qt"))
+    # So raizes cuja unidade existe: Join-Path numa unidade ausente
+    # (ex.: D: sem disco) lanca DriveNotFound em vez de retornar falso.
+    $raizesQt = @("C:\Qt", "D:\Qt", (Join-Path $env:USERPROFILE "Qt")) |
+        Where-Object { Test-Path $_ }
     $padroes = @("msvc2022_64", "mingw_64")
     $encontrados = @()
     foreach ($padrao in $padroes) {
