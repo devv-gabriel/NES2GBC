@@ -336,7 +336,7 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
     }
 
     // Segue as entradas das tabelas detectadas nesta rodada.
-    let candidatos = detectar_tabelas_salto(&resultado);
+    let candidatos = detectar_tabelas_salto(rom, &resultado);
     for candidato in &candidatos {
         if !tabelas_processadas.insert((candidato.local, candidato.tabela)) {
             continue;
@@ -400,7 +400,7 @@ fn seguir_tabela_salto(
 
 /// Detecta os dois idiomas classicos de tabela de salto. O candidato entra
 /// no relatorio e as entradas sao seguidas por `seguir_tabela_salto`.
-fn detectar_tabelas_salto(descoberta: &Descoberta) -> Vec<CandidatoTabelaSalto> {
+fn detectar_tabelas_salto(rom: &Rom, descoberta: &Descoberta) -> Vec<CandidatoTabelaSalto> {
     let locais: Vec<Local> = descoberta.instrucoes.keys().copied().collect();
     let mut candidatos = Vec::new();
 
@@ -457,6 +457,80 @@ fn detectar_tabelas_salto(descoberta: &Descoberta) -> Vec<CandidatoTabelaSalto> 
                 tabela: a.operando,
                 idioma: "ponteiro na pagina zero",
             });
+        }
+    }
+    // Despachante generico (padrao Konami): a rotina faz
+    // ASL A / TAY / LDA (zp),Y / STA zp2 / INY / LDA (zp),Y /
+    // STA zp2+1 / JMP (zp2), e quem chama carrega o ponteiro da
+    // tabela com LDA tab / STA zp / LDA tab+1 / STA zp+1 e salta
+    // para o despachante. A tabela fica no endereco guardado em tab.
+    let mut despachantes: Vec<(Local, u16)> = Vec::new();
+    for i in 0..locais.len().saturating_sub(7) {
+        if !contiguas(i, 8) {
+            continue;
+        }
+        let v: Vec<Instrucao> = (0..8).map(|k| instrucao(i + k)).collect();
+        if v[0].mnemonico == Mnemonico::Asl
+            && v[0].modo == ModoEndereco::Acumulador
+            && v[1].mnemonico == Mnemonico::Tay
+            && v[2].mnemonico == Mnemonico::Lda
+            && v[2].modo == ModoEndereco::IndiretoY
+            && v[3].mnemonico == Mnemonico::Sta
+            && v[3].modo == ModoEndereco::PaginaZero
+            && v[4].mnemonico == Mnemonico::Iny
+            && v[5].mnemonico == Mnemonico::Lda
+            && v[5].modo == ModoEndereco::IndiretoY
+            && v[5].operando == v[2].operando
+            && v[6].mnemonico == Mnemonico::Sta
+            && v[6].modo == ModoEndereco::PaginaZero
+            && v[6].operando == v[3].operando.wrapping_add(1)
+            && v[7].mnemonico == Mnemonico::Jmp
+            && v[7].modo == ModoEndereco::Indireto
+            && v[7].operando == v[3].operando
+        {
+            despachantes.push((locais[i], v[2].operando));
+        }
+    }
+    for (despachante, zp) in despachantes {
+        for i in 0..locais.len().saturating_sub(4) {
+            if !contiguas(i, 5) {
+                continue;
+            }
+            let (a, b, c, d, e) = (instrucao(i), instrucao(i + 1), instrucao(i + 2), instrucao(i + 3), instrucao(i + 4));
+            // LDA tab / STA zp / LDA tab+1 / STA zp+1 / (LDA indice)? / JMP despachante
+            let salto = if e.mnemonico == Mnemonico::Jmp && e.modo == ModoEndereco::Absoluto {
+                Some(e.operando)
+            } else if i + 5 < locais.len() && contiguas(i, 6) {
+                let f = instrucao(i + 5);
+                if f.mnemonico == Mnemonico::Jmp && f.modo == ModoEndereco::Absoluto {
+                    Some(f.operando)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if a.mnemonico == Mnemonico::Lda
+                && a.modo == ModoEndereco::Absoluto
+                && b.mnemonico == Mnemonico::Sta
+                && b.modo == ModoEndereco::PaginaZero
+                && b.operando == zp
+                && c.mnemonico == Mnemonico::Lda
+                && c.modo == ModoEndereco::Absoluto
+                && c.operando == a.operando.wrapping_add(1)
+                && d.mnemonico == Mnemonico::Sta
+                && d.modo == ModoEndereco::PaginaZero
+                && d.operando == zp.wrapping_add(1)
+                && salto == Some(despachante.endereco)
+            {
+                if let Some(tabela) = ler_u16(rom, a.operando) {
+                    candidatos.push(CandidatoTabelaSalto {
+                        local: locais[i],
+                        tabela,
+                        idioma: "despachante generico",
+                    });
+                }
+            }
         }
     }
     candidatos
@@ -729,5 +803,30 @@ mod testes {
         let prg = vec![0u8; 32 * 1024];
         let erro = descobrir(&rom_com_programa(prg, 4)).unwrap_err();
         assert!(matches!(erro, Erro::MapperNaoSuportado { mapper: 4, .. }));
+    }
+    #[test]
+    fn segue_tabela_do_despachante_generico() {
+        // Padrao do Antarctic Adventure: chamador carrega ponteiro da
+        // tabela e salta para o despachante ASL/TAY/LDA (zp),Y/JMP (zp2).
+        let mut prg = vec![0u8; 32 * 1024];
+        // Chamador $C000: LDA $C100; STA $80; LDA $C101; STA $81;
+        // LDA $00; JMP $C020
+        por(&mut prg, 0xc000, &[0xad, 0x00, 0xc1, 0x85, 0x80, 0xad, 0x01, 0xc1, 0x85, 0x81, 0xa5, 0x00, 0x4c, 0x20, 0xc0]);
+        // Despachante $C020: ASL A; TAY; LDA ($80),Y; STA $82; INY;
+        // LDA ($80),Y; STA $83; JMP ($0082)
+        por(&mut prg, 0xc020, &[0x0a, 0xa8, 0xb1, 0x80, 0x85, 0x82, 0xc8, 0xb1, 0x80, 0x85, 0x83, 0x6c, 0x82, 0x00]);
+        // Ponteiro em $C100 -> tabela $C110; entradas $C030 e $C040.
+        por(&mut prg, 0xc100, &[0x10, 0xc1]);
+        por(&mut prg, 0xc110, &[0x30, 0xc0, 0x40, 0xc0, 0x00, 0x00]);
+        por(&mut prg, 0xc030, &[0xa9, 0x01, 0x60]); // LDA #$01; RTS
+        por(&mut prg, 0xc040, &[0xa9, 0x02, 0x60]); // LDA #$02; RTS
+        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert!(descoberta.instrucoes.contains_key(&Local { banco: 1, endereco: 0xc030 }));
+        assert!(descoberta.instrucoes.contains_key(&Local { banco: 1, endereco: 0xc040 }));
+        assert!(descoberta
+            .candidatos_tabela_salto
+            .iter()
+            .any(|c| c.idioma == "despachante generico" && c.tabela == 0xc110));
     }
 }

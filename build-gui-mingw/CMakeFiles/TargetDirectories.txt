@@ -1,0 +1,5 @@
+C:/Users/santo/NES2GBC/build-gui-mingw/CMakeFiles/nes2gbc-gui.dir
+C:/Users/santo/NES2GBC/build-gui-mingw/CMakeFiles/edit_cache.dir
+C:/Users/santo/NES2GBC/build-gui-mingw/CMakeFiles/rebuild_cache.dir
+C:/Users/santo/NES2GBC/build-gui-mingw/CMakeFiles/nes2gbc-gui_autogen_timestamp_deps.dir
+C:/Users/santo/NES2GBC/build-gui-mingw/CMakeFiles/nes2gbc-gui_autogen.dir

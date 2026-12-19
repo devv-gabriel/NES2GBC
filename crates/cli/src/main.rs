@@ -174,12 +174,6 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
             descoberta.conflitos_sobreposicao.len()
         ));
     }
-    if !descoberta.candidatos_tabela_salto.is_empty() {
-        motivos.push(format!(
-            "{} candidato(s) a tabela de salto nao seguidos",
-            descoberta.candidatos_tabela_salto.len()
-        ));
-    }
     if motivos.is_empty() {
         println!("RESULTADO: convertivel sem risco conhecido (mapper 0/NROM)");
     } else {

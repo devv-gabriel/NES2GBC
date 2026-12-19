@@ -371,12 +371,6 @@ pub fn gerar(rom: &Rom, descoberta: &Descoberta) -> Result<ResultadoGeracao, Err
             descoberta.conflitos_sobreposicao.len()
         ));
     }
-    if !descoberta.candidatos_tabela_salto.is_empty() {
-        motivos.push(format!(
-            "{} candidato(s) a tabela de salto nao seguidos",
-            descoberta.candidatos_tabela_salto.len()
-        ));
-    }
     if motivos.is_empty() {
         relatorio.push_str("\nRESULTADO: gerado sem risco conhecido");
     } else {
