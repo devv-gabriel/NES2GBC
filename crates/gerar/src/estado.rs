@@ -67,3 +67,4 @@ pub const DESP_SEGMENTO: u16 = 0xcb13; // u16
 /// Rolagem total usada na copia da janela (base do split).
 pub const ROLAGEM_BASE_X: u16 = 0xcb15; // u16
 pub const ROLAGEM_BASE_Y: u16 = 0xcb17; // u16
+pub const LCDC_SALVO: u16 = 0xcb19;

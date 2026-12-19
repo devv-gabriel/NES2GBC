@@ -1,0 +1,8 @@
+# ninja log v6
+66	556	8193563234597160	nes2gbc-gui_autogen/timestamp	37662e3e5cd1d262
+66	556	8193563234597160	nes2gbc-gui_autogen/mocs_compilation.cpp	37662e3e5cd1d262
+66	556	8193563234597160	C:/Users/santo/NES2GBC/build-gui/nes2gbc-gui_autogen/timestamp	37662e3e5cd1d262
+66	556	8193563234597160	C:/Users/santo/NES2GBC/build-gui/nes2gbc-gui_autogen/mocs_compilation.cpp	37662e3e5cd1d262
+567	803	8193563235998157	CMakeFiles/nes2gbc-gui.dir/nes2gbc-gui_autogen/mocs_compilation.cpp.obj	dfa1636ddc6ba6b3
+580	8808	8193563236157873	CMakeFiles/nes2gbc-gui.dir/src/main.cpp.obj	9b73ce5c6f4a658
+8821	9361	8193563318550433	nes2gbc-gui.exe	eb4fb321e18ee52d

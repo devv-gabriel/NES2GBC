@@ -1002,6 +1002,13 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ret_cond(COND_Z);
     m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_SUJO);
+    // Desliga a LCD durante a copia: em hardware/emulador fiel, escrita
+    // em VRAM/OAM/paleta durante o desenho e ignorada, e a copia da
+    // janela nao cabe no VBlank. Sem isto a tela fica preta fora do
+    // simulador. Religa no fim com o LCDC calculado abaixo.
+    m.ldh_a_imm(0x40);
+    m.and_imm(0x7f);
+    m.ldh_imm_a(0x40);
     // LCDC: ligado, tiles $8000, mapa $9800; BG/sprites pela mascara;
     // sprite 8x16 pelo ctrl bit5.
     m.ld_r_imm(REG_B, 0x90);
@@ -1027,7 +1034,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_B, REG_A);
     m.rotulo("video_sprite_8x8");
     m.ld_r_r(REG_A, REG_B);
-    m.ldh_imm_a(0x40);
+    m.ld_mem_a(LCDC_SALVO);
     // Rolagem fina; a parte grossa ja foi para a copia da janela.
     m.ld_a_mem(PPU_CTRL);
     m.bit_r(0, REG_A);
@@ -1081,6 +1088,8 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.call_rotulo("copiar_janela");
     m.xor_r(REG_A);
     m.ldh_imm_a(0x4f);
+    m.ld_a_mem(LCDC_SALVO);
+    m.ldh_imm_a(0x40);
     m.ret();
 
     // Split de rolagem: escrita em $2000/$2005 durante o quadro visivel
