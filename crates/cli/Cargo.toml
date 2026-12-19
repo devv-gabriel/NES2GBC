@@ -1,0 +1,15 @@
+[package]
+name = "nes2gbc"
+version.workspace = true
+edition.workspace = true
+description = "CLI do recompilador estatico NES para Game Boy Color"
+
+[[bin]]
+name = "nes2gbc"
+path = "src/main.rs"
+
+[dependencies]
+ines = { path = "../ines" }
+mos6502 = { path = "../mos6502" }
+descobrir = { path = "../descobrir" }
+gerar = { path = "../gerar" }

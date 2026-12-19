@@ -1,0 +1,9 @@
+[package]
+name = "ir"
+version.workspace = true
+edition.workspace = true
+description = "Representacao intermediaria, liveness de flags e interpretador de referencia do nes2gbc"
+
+[dependencies]
+descobrir = { path = "../descobrir" }
+mos6502 = { path = "../mos6502" }

@@ -1,0 +1,524 @@
+//! Descoberta estatica de codigo (marco M1).
+//!
+//! Nesta primeira versao so o mapper 0 (NROM, PRG de 16 ou 32 KiB) e
+//! suportado. Isso e proposital: a descoberta precisa saber, para cada
+//! endereco da CPU, qual banco fisico esta mapeado; cada mapper novo entra
+//! com o seu modelo de bancos e os seus testes, nao com um chute generico.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use ines::Rom;
+use mos6502::{Instrucao, Mnemonico, ModoEndereco};
+
+/// Endereco qualificado por banco: o mesmo endereco da CPU pode ser bancos
+/// fisicos diferentes, entao o endereco sozinho nao identifica o codigo.
+/// `banco` e o indice da pagina de 16 KiB da PRG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Local {
+    pub banco: u16,
+    pub endereco: u16,
+}
+
+impl fmt::Display for Local {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:${:04X}", self.banco, self.endereco)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evidencia {
+    Vetor,
+    Estatica,
+    Heuristica,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TipoAresta {
+    Sequencia,
+    DesvioTomado,
+    DesvioNaoTomado,
+    Salto,
+    Chamada,
+}
+
+impl fmt::Display for TipoAresta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sequencia => write!(f, "sequencia"),
+            Self::DesvioTomado => write!(f, "desvio tomado"),
+            Self::DesvioNaoTomado => write!(f, "desvio nao tomado"),
+            Self::Salto => write!(f, "salto"),
+            Self::Chamada => write!(f, "chamada"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bloco {
+    pub inicio: Local,
+    pub instrucoes: Vec<Local>,
+    pub sucessores: Vec<(TipoAresta, Local)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidatoTabelaSalto {
+    pub local: Local,
+    pub tabela: u16,
+    pub idioma: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Descoberta {
+    pub instrucoes: BTreeMap<Local, Instrucao>,
+    pub blocos: Vec<Bloco>,
+    pub funcoes: BTreeSet<Local>,
+    pub entradas: Vec<( &'static str, Local)>,
+    pub saltos_indiretos_nao_resolvidos: BTreeSet<Local>,
+    pub alvos_fora_da_rom: BTreeSet<(Local, u16)>,
+    pub conflitos_sobreposicao: BTreeSet<Local>,
+    pub candidatos_tabela_salto: Vec<CandidatoTabelaSalto>,
+    pub avisos: BTreeSet<String>,
+    pub bytes_codigo: BTreeSet<usize>,
+    pub total_prg: usize,
+}
+
+impl Descoberta {
+    pub fn cobertura_percentual(&self) -> f64 {
+        if self.total_prg == 0 {
+            0.0
+        } else {
+            self.bytes_codigo.len() as f64 * 100.0 / self.total_prg as f64
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Erro {
+    MapperNaoSuportado { mapper: u16, nome: &'static str },
+    TamanhoPrgNaoSuportado { tamanho: usize },
+    EnderecoForaDaRom(u16),
+    Decodificacao(mos6502::Erro),
+}
+
+impl fmt::Display for Erro {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MapperNaoSuportado { mapper, nome } => write!(
+                f,
+                "mapper {mapper} ({nome}) ainda nao suportado na descoberta; \
+                 esta versao cobre o mapper 0 (NROM)"
+            ),
+            Self::TamanhoPrgNaoSuportado { tamanho } => write!(
+                f,
+                "PRG de {tamanho} bytes nao suportada no NROM (esperado 16384 ou 32768)"
+            ),
+            Self::EnderecoForaDaRom(endereco) => {
+                write!(f, "endereco ${endereco:04X} esta fora da PRG ROM")
+            }
+            Self::Decodificacao(erro) => write!(f, "{erro}"),
+        }
+    }
+}
+
+impl std::error::Error for Erro {}
+
+fn validar(rom: &Rom) -> Result<(), Erro> {
+    if rom.cabecalho.mapper != 0 {
+        return Err(Erro::MapperNaoSuportado {
+            mapper: rom.cabecalho.mapper,
+            nome: ines::nome_mapper(rom.cabecalho.mapper),
+        });
+    }
+    if rom.prg.len() != 16 * 1024 && rom.prg.len() != 32 * 1024 {
+        return Err(Erro::TamanhoPrgNaoSuportado { tamanho: rom.prg.len() });
+    }
+    Ok(())
+}
+
+/// Converte um endereco da CPU no local fisico canonico.
+/// No NROM de 16 KiB, $8000-$BFFF e espelho de $C000-$FFFF: canonizamos para
+/// a janela alta, para o mesmo byte nao ser contado duas vezes.
+pub fn local_de_endereco(rom: &Rom, endereco: u16) -> Option<Local> {
+    if endereco < 0x8000 {
+        return None;
+    }
+    if rom.prg.len() == 16 * 1024 {
+        Some(Local { banco: 0, endereco: endereco | 0x4000 })
+    } else {
+        Some(Local {
+            banco: if endereco >= 0xc000 { 1 } else { 0 },
+            endereco,
+        })
+    }
+}
+
+pub fn deslocamento_prg(local: Local) -> usize {
+    local.banco as usize * 16 * 1024 + (local.endereco as usize & 0x3fff)
+}
+
+fn byte_em(rom: &Rom, local: Local) -> u8 {
+    rom.prg[deslocamento_prg(local)]
+}
+
+fn ler_u16(rom: &Rom, endereco: u16) -> Option<u16> {
+    let baixo = local_de_endereco(rom, endereco)?;
+    let alto = local_de_endereco(rom, endereco.wrapping_add(1))?;
+    Some(u16::from_le_bytes([byte_em(rom, baixo), byte_em(rom, alto)]))
+}
+
+pub fn instrucao_em(rom: &Rom, endereco: u16) -> Result<(Local, Instrucao), Erro> {
+    validar(rom)?;
+    let local = local_de_endereco(rom, endereco).ok_or(Erro::EnderecoForaDaRom(endereco))?;
+    let mut bytes = Vec::with_capacity(3);
+    for i in 0..3u16 {
+        match local_de_endereco(rom, local.endereco.wrapping_add(i)) {
+            Some(l) => bytes.push(byte_em(rom, l)),
+            None => break,
+        }
+    }
+    let instrucao = mos6502::decodificar(&bytes).map_err(Erro::Decodificacao)?;
+    Ok((local, instrucao))
+}
+
+struct Sucessor {
+    tipo: TipoAresta,
+    alvo_cpu: Option<u16>,
+}
+
+fn sucessores(local: Local, instrucao: &Instrucao) -> Vec<Sucessor> {
+    let seguinte = local.endereco.wrapping_add(instrucao.tamanho as u16);
+    let sequencia = Sucessor { tipo: TipoAresta::Sequencia, alvo_cpu: Some(seguinte) };
+    match instrucao.mnemonico {
+        Mnemonico::Jmp => {
+            if instrucao.modo == ModoEndereco::Indireto {
+                vec![Sucessor { tipo: TipoAresta::Salto, alvo_cpu: None }]
+            } else {
+                vec![Sucessor { tipo: TipoAresta::Salto, alvo_cpu: Some(instrucao.operando) }]
+            }
+        }
+        Mnemonico::Jsr => vec![
+            Sucessor { tipo: TipoAresta::Chamada, alvo_cpu: Some(instrucao.operando) },
+            sequencia,
+        ],
+        Mnemonico::Rts | Mnemonico::Rti | Mnemonico::Brk => Vec::new(),
+        mnemonico if mnemonico.eh_desvio_condicional() => vec![
+            Sucessor {
+                tipo: TipoAresta::DesvioTomado,
+                alvo_cpu: instrucao.destino_desvio(local.endereco),
+            },
+            Sucessor { tipo: TipoAresta::DesvioNaoTomado, alvo_cpu: Some(seguinte) },
+        ],
+        _ => vec![sequencia],
+    }
+}
+
+pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
+    validar(rom)?;
+
+    let mut resultado = Descoberta {
+        total_prg: rom.prg.len(),
+        ..Descoberta::default()
+    };
+
+    // Fila ordenada (BTreeSet): a mesma ROM gera sempre o mesmo relatorio,
+    // byte a byte, sem depender de ordem de hash.
+    let mut fila: BTreeSet<Local> = BTreeSet::new();
+
+    for (nome, vetor) in [("NMI", 0xfffa), ("RESET", 0xfffc), ("IRQ/BRK", 0xfffe)] {
+        match ler_u16(rom, vetor).and_then(|alvo| local_de_endereco(rom, alvo).map(|l| (alvo, l))) {
+            Some((_, local)) => {
+                resultado.entradas.push((nome, local));
+                fila.insert(local);
+            }
+            None => {
+                resultado.avisos.insert(format!(
+                    "vetor {nome} em ${vetor:04X} nao aponta para a PRG ROM"
+                ));
+            }
+        }
+    }
+
+    while let Some(local) = fila.iter().next().copied() {
+        fila.remove(&local);
+        if resultado.instrucoes.contains_key(&local) {
+            continue;
+        }
+        if resultado.bytes_codigo.contains(&deslocamento_prg(local)) {
+            // Alguem salta para o meio de uma instrucao ja decodificada.
+            // Nao resolvemos sozinhos: isso e conflito para revisao.
+            resultado.conflitos_sobreposicao.insert(local);
+            continue;
+        }
+
+        let (_, instrucao) = match instrucao_em(rom, local.endereco) {
+            Ok(par) => par,
+            Err(erro) => {
+                resultado
+                    .avisos
+                    .insert(format!("{local}: {erro}; caminho encerrado aqui"));
+                continue;
+            }
+        };
+
+        for i in 0..instrucao.tamanho as u16 {
+            if let Some(parte) = local_de_endereco(rom, local.endereco.wrapping_add(i)) {
+                resultado.bytes_codigo.insert(deslocamento_prg(parte));
+            }
+        }
+        resultado.instrucoes.insert(local, instrucao);
+
+        if instrucao.mnemonico == Mnemonico::Jmp && instrucao.modo == ModoEndereco::Indireto {
+            resultado.saltos_indiretos_nao_resolvidos.insert(local);
+        }
+        if instrucao.mnemonico == Mnemonico::Brk {
+            resultado.avisos.insert(format!(
+                "{local}: BRK encontrado; o byte seguinte e assinatura, nao codigo"
+            ));
+        }
+
+        for sucessor in sucessores(local, &instrucao) {
+            match sucessor.alvo_cpu {
+                Some(alvo) => match local_de_endereco(rom, alvo) {
+                    Some(destino) => {
+                        if sucessor.tipo == TipoAresta::Chamada {
+                            resultado.funcoes.insert(destino);
+                        }
+                        if !resultado.instrucoes.contains_key(&destino) {
+                            fila.insert(destino);
+                        }
+                    }
+                    None => {
+                        resultado.alvos_fora_da_rom.insert((local, alvo));
+                    }
+                },
+                None => {
+                    if sucessor.tipo != TipoAresta::Salto {
+                        resultado.avisos.insert(format!(
+                            "{local}: destino de desvio fora do espaco de 16 bits"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    resultado.candidatos_tabela_salto = detectar_tabelas_salto(&resultado);
+    resultado.blocos = montar_blocos(rom, &resultado);
+    Ok(resultado)
+}
+
+/// Detecta os dois idiomas classicos de tabela de salto. O candidato entra
+/// no relatorio como heuristica para revisao; nenhuma entrada da tabela e
+/// seguida automaticamente, porque o numero de entradas e desconhecido.
+fn detectar_tabelas_salto(descoberta: &Descoberta) -> Vec<CandidatoTabelaSalto> {
+    let locais: Vec<Local> = descoberta.instrucoes.keys().copied().collect();
+    let mut candidatos = Vec::new();
+
+    let instrucao = |indice: usize| descoberta.instrucoes[&locais[indice]];
+    let contiguas = |inicio: usize, quantidade: usize| {
+        (0..quantidade - 1).all(|i| {
+            let atual = locais[inicio + i];
+            let proxima = locais[inicio + i + 1];
+            atual.banco == proxima.banco
+                && atual.endereco + instrucao(inicio + i).tamanho as u16 == proxima.endereco
+        })
+    };
+
+    for i in 0..locais.len().saturating_sub(4) {
+        if !contiguas(i, 5) {
+            continue;
+        }
+        let (a, b, c, d, e) = (instrucao(i), instrucao(i + 1), instrucao(i + 2), instrucao(i + 3), instrucao(i + 4));
+
+        // LDA tab+1,X / PHA / LDA tab,X / PHA / RTS
+        if a.mnemonico == Mnemonico::Lda
+            && a.modo == ModoEndereco::AbsolutoX
+            && b.mnemonico == Mnemonico::Pha
+            && c.mnemonico == Mnemonico::Lda
+            && c.modo == ModoEndereco::AbsolutoX
+            && d.mnemonico == Mnemonico::Pha
+            && e.mnemonico == Mnemonico::Rts
+            && a.operando == c.operando.wrapping_add(1)
+        {
+            candidatos.push(CandidatoTabelaSalto {
+                local: locais[i],
+                tabela: c.operando,
+                idioma: "truque do RTS",
+            });
+        }
+
+        // LDA tab,X / STA ptr / LDA tab+1,X / STA ptr+1 / JMP (ptr)
+        if a.mnemonico == Mnemonico::Lda
+            && a.modo == ModoEndereco::AbsolutoX
+            && b.mnemonico == Mnemonico::Sta
+            && b.modo == ModoEndereco::PaginaZero
+            && c.mnemonico == Mnemonico::Lda
+            && c.modo == ModoEndereco::AbsolutoX
+            && c.operando == a.operando.wrapping_add(1)
+            && d.mnemonico == Mnemonico::Sta
+            && d.modo == ModoEndereco::PaginaZero
+            && d.operando == b.operando.wrapping_add(1)
+            && e.mnemonico == Mnemonico::Jmp
+            && e.modo == ModoEndereco::Indireto
+            && e.operando == b.operando
+        {
+            candidatos.push(CandidatoTabelaSalto {
+                local: locais[i],
+                tabela: a.operando,
+                idioma: "ponteiro na pagina zero",
+            });
+        }
+    }
+    candidatos
+}
+
+fn montar_blocos(rom: &Rom, descoberta: &Descoberta) -> Vec<Bloco> {
+    let mut lideres: BTreeSet<Local> = descoberta.entradas.iter().map(|(_, local)| *local).collect();
+    lideres.extend(descoberta.funcoes.iter().copied());
+    for (local, instrucao) in &descoberta.instrucoes {
+        for sucessor in sucessores(*local, instrucao) {
+            // Sequencia comum nao abre bloco; so a continuacao depois de
+            // um JSR e lider (o desvio nao tomado ja entra pelo seu tipo).
+            let abre_bloco = sucessor.tipo != TipoAresta::Sequencia
+                || instrucao.mnemonico == Mnemonico::Jsr;
+            if !abre_bloco {
+                continue;
+            }
+            if let Some(destino) = sucessor
+                .alvo_cpu
+                .and_then(|alvo| local_de_endereco(rom, alvo))
+            {
+                if descoberta.instrucoes.contains_key(&destino) {
+                    lideres.insert(destino);
+                }
+            }
+        }
+    }
+
+    let mut blocos: Vec<Bloco> = Vec::new();
+    let mut anterior: Option<(Local, Instrucao)> = None;
+    for (local, instrucao) in &descoberta.instrucoes {
+        let contiguo = anterior.is_some_and(|(local_anterior, instrucao_anterior)| {
+            local_anterior.banco == local.banco
+                && local_anterior.endereco + instrucao_anterior.tamanho as u16 == local.endereco
+        });
+        if !contiguo || lideres.contains(local) || blocos.is_empty() {
+            blocos.push(Bloco {
+                inicio: *local,
+                instrucoes: Vec::new(),
+                sucessores: Vec::new(),
+            });
+        }
+        blocos.last_mut().unwrap().instrucoes.push(*local);
+        anterior = Some((*local, *instrucao));
+    }
+
+    for bloco in &mut blocos {
+        let ultimo = *bloco.instrucoes.last().unwrap();
+        let instrucao = descoberta.instrucoes[&ultimo];
+        let mut vistos = BTreeSet::new();
+        for sucessor in sucessores(ultimo, &instrucao) {
+            if let Some(destino) = sucessor
+                .alvo_cpu
+                .and_then(|alvo| local_de_endereco(rom, alvo))
+            {
+                if descoberta.instrucoes.contains_key(&destino)
+                    && vistos.insert((sucessor.tipo, destino))
+                {
+                    bloco.sucessores.push((sucessor.tipo, destino));
+                }
+            }
+        }
+    }
+    blocos
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn rom_com_programa(prg: Vec<u8>, mapper: u16) -> Rom {
+        let mut cabecalho = vec![0u8; 16];
+        cabecalho[0..4].copy_from_slice(b"NES\x1a");
+        cabecalho[4] = (prg.len() / (16 * 1024)) as u8;
+        cabecalho[6] = ((mapper & 0x0f) as u8) << 4;
+        cabecalho[7] = (mapper & 0xf0) as u8;
+        let mut bytes = cabecalho;
+        bytes.extend_from_slice(&prg);
+        ines::analisar(&bytes).unwrap()
+    }
+
+    fn por(prg: &mut [u8], endereco: u16, bytes: &[u8]) {
+        let inicio = (endereco as usize) & 0x7fff;
+        prg[inicio..inicio + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn vetores(prg: &mut [u8], nmi: u16, reset: u16, irq: u16) {
+        let base = prg.len() - 6;
+        prg[base..base + 2].copy_from_slice(&nmi.to_le_bytes());
+        prg[base + 2..base + 4].copy_from_slice(&reset.to_le_bytes());
+        prg[base + 4..base + 6].copy_from_slice(&irq.to_le_bytes());
+    }
+
+    #[test]
+    fn descobre_codigo_funcao_e_blocos() {
+        let mut prg = vec![0u8; 32 * 1024];
+        por(&mut prg, 0xc000, &[0x78]); // SEI
+        por(&mut prg, 0xc001, &[0x20, 0x10, 0xc0]); // JSR $C010
+        por(&mut prg, 0xc004, &[0x4c, 0x04, 0xc0]); // JMP $C004
+        por(&mut prg, 0xc010, &[0xa9, 0x42, 0x85, 0x10, 0x60]); // LDA #$42; STA $10; RTS
+        por(&mut prg, 0xc020, &[0x40]); // RTI
+        vetores(&mut prg, 0xc020, 0xc000, 0xc020);
+
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert_eq!(descoberta.instrucoes.len(), 7);
+        assert_eq!(descoberta.bytes_codigo.len(), 13);
+        assert!(descoberta.funcoes.contains(&Local { banco: 1, endereco: 0xc010 }));
+        assert!(descoberta.saltos_indiretos_nao_resolvidos.is_empty());
+        assert_eq!(descoberta.blocos.len(), 4);
+    }
+
+    #[test]
+    fn salto_indireto_fica_nao_resolvido() {
+        let mut prg = vec![0u8; 32 * 1024];
+        por(&mut prg, 0xc000, &[0x6c, 0x10, 0x00]); // JMP ($0010)
+        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert_eq!(descoberta.saltos_indiretos_nao_resolvidos.len(), 1);
+    }
+
+    #[test]
+    fn detecta_truque_do_rts_sem_seguir_a_tabela() {
+        let mut prg = vec![0u8; 32 * 1024];
+        // LDA $C101,X / PHA / LDA $C100,X / PHA / RTS
+        por(&mut prg, 0xc000, &[0xbd, 0x01, 0xc1, 0x48, 0xbd, 0x00, 0xc1, 0x48, 0x60]);
+        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert_eq!(descoberta.candidatos_tabela_salto.len(), 1);
+        assert_eq!(descoberta.candidatos_tabela_salto[0].tabela, 0xc100);
+    }
+
+    #[test]
+    fn nrom_16k_canoniza_espelho() {
+        let mut prg = vec![0u8; 16 * 1024];
+        prg[0] = 0x78; // SEI em $8000 e em $C000 (espelho)
+        prg[1] = 0x4c;
+        prg[2] = 0x01;
+        prg[3] = 0xc0; // JMP $C001 (para si mesmo, na janela alta)
+        // RESET aponta para $8000, espelho de $C000.
+        vetores(&mut prg, 0x8000, 0x8000, 0x8000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 0, endereco: 0xc000 }));
+        assert_eq!(descoberta.bytes_codigo.len(), 4);
+    }
+
+    #[test]
+    fn mapper_nao_suportado_e_erro_claro() {
+        let prg = vec![0u8; 32 * 1024];
+        let erro = descobrir(&rom_com_programa(prg, 4)).unwrap_err();
+        assert!(matches!(erro, Erro::MapperNaoSuportado { mapper: 4, .. }));
+    }
+}

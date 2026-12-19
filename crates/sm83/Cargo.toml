@@ -1,0 +1,5 @@
+[package]
+name = "sm83"
+version.workspace = true
+edition.workspace = true
+description = "Simulador minimo da CPU SM83 (Game Boy Color) para verificacao do nes2gbc"

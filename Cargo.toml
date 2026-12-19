@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ines",
+    "crates/mos6502",
+    "crates/descobrir",
+    "crates/ir",
+    "crates/sm83",
+    "crates/cli",
+    "crates/gerar",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
