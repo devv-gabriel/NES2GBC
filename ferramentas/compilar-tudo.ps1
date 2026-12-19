@@ -36,9 +36,16 @@ function QtValido([string]$Prefixo) {
     return $Prefixo -and (Test-Path (Join-Path $Prefixo "lib\cmake\Qt6\Qt6Config.cmake"))
 }
 if (-not (QtValido $QtPrefixo)) {
+    # Prefere MSVC; aceita MinGW (a GUI e so a casca, o nucleo Rust
+    # continua compilado com MSVC e os dois so conversam por processo).
     $encontrados = @(Get-ChildItem "C:\Qt\*\msvc*_64" -Directory -ErrorAction SilentlyContinue |
         Where-Object { QtValido $_.FullName } |
         Sort-Object FullName -Descending)
+    if (-not $encontrados) {
+        $encontrados = @(Get-ChildItem "C:\Qt\*\mingw_64" -Directory -ErrorAction SilentlyContinue |
+            Where-Object { QtValido $_.FullName } |
+            Sort-Object FullName -Descending)
+    }
     if ($encontrados) {
         if ($QtPrefixo) {
             Write-Warning "Qt 6 nao encontrado em $QtPrefixo; usando $($encontrados[0].FullName)"
@@ -47,7 +54,7 @@ if (-not (QtValido $QtPrefixo)) {
     }
 }
 if (-not (QtValido $QtPrefixo)) {
-    throw "Qt 6 para MSVC nao encontrado (procurei em C:\Qt\*\msvc*_64). Instale pelo instalador do Qt marcando a versao MSVC 2022 64-bit, ou passe -QtPrefixo com o caminho certo."
+    throw "Qt 6 nao encontrado (procurei em C:\Qt\*\msvc*_64 e C:\Qt\*\mingw_64). Instale pelo instalador do Qt, ou passe -QtPrefixo com o caminho certo."
 }
 Write-Host "Qt: $QtPrefixo"
 
@@ -87,15 +94,35 @@ if (Test-Path (Join-Path $ninjaDir "ninja.exe")) {
 
 Executar "Testando o nucleo Rust" { & $cargo test --offline }
 Executar "Compilando o nucleo Rust" { & $cargo build --release --offline }
-Executar "Configurando a GUI Qt 6" {
-    & $cmake -S interface-qt -B build-gui -DCMAKE_PREFIX_PATH="$QtPrefixo"
-}
-Executar "Compilando a GUI Qt 6" {
-    & $cmake --build build-gui --config Release
+$ehMingw = (Split-Path $QtPrefixo -Leaf) -like "mingw*"
+if ($ehMingw) {
+    # Compilador MinGW que vem com o Qt, em Tools\mingw*_64\bin.
+    $mingwBin = Get-ChildItem (Join-Path $QtPrefixo "..\..\Tools\mingw*_64\bin") -Directory -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if (-not $mingwBin) {
+        throw "Qt MinGW encontrado, mas o compilador em C:\Qt\Tools\mingw*_64 nao. No instalador do Qt, marque Tools > MinGW."
+    }
+    $env:PATH = "$($mingwBin.FullName);$env:PATH"
+    Write-Host "MinGW: $($mingwBin.FullName)"
+    Executar "Configurando a GUI Qt 6 (MinGW + Ninja)" {
+        & $cmake -S interface-qt -B build-gui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QtPrefixo"
+    }
+    Executar "Compilando a GUI Qt 6" {
+        & $cmake --build build-gui
+    }
+    $guiGerada = "build-gui\nes2gbc-gui.exe"
+} else {
+    Executar "Configurando a GUI Qt 6" {
+        & $cmake -S interface-qt -B build-gui -DCMAKE_PREFIX_PATH="$QtPrefixo"
+    }
+    Executar "Compilando a GUI Qt 6" {
+        & $cmake --build build-gui --config Release
+    }
+    $guiGerada = "build-gui\Release\nes2gbc-gui.exe"
 }
 
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item -Force "build-gui\Release\nes2gbc-gui.exe" "dist\"
+Copy-Item -Force $guiGerada "dist\"
 Copy-Item -Force "target\release\nes2gbc.exe" "dist\"
 
 # windeployqt copia as DLLs do Qt para junto da GUI, para ela abrir sem
