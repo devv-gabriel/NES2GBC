@@ -1,0 +1,127 @@
+diff --git a/README.md b/README.md
+index 674ae0f..df107df 100644
+--- a/README.md
++++ b/README.md
+@@ -9,7 +9,7 @@ O desenho completo está em [`docs/arquitetura.md`](docs/arquitetura.md).
+ A interface principal é a **GUI Qt 6**: ROM de NES na entrada, ROM
+ `.gbc` na saída.
+ 
+-## Estado atual: 0.3 (M0–M4 para NROM, multi-banco; alvo: Antarctic Adventure)
++## Estado atual: 0.3.1 (M0–M4 para NROM, multi-banco; alvo: Antarctic Adventure)
+ 
+ **Funciona hoje**
+ 
+@@ -44,7 +44,7 @@ A interface principal é a **GUI Qt 6**: ROM de NES na entrada, ROM
+   SCX/SCY na hora, relativo à base da cópia — HUD fixo + área rolando),
+   atributos por tile, paletas NES →
+   RGB555, OAM convertida (40 sprites) com DMA `$4014`, status/VBlank,
+-  sprite 0 hit aproximado e joypad `$4016` completo.
++  sprite 0 hit aproximado (só com BG e sprites ligados e sprite dentro da tela; sprite escondido em Y=$FF não gera hit falso) e joypad `$4016` completo.
+ - **Áudio parcial**: canais de pulso 1/2 mapeados de forma aproximada
+   para CH1/CH2; registradores APU sombreados.
+ - **GUI Qt 6**: entrada `.nes` (botão ou arrastar e soltar), saída
+@@ -55,11 +55,11 @@ A interface principal é a **GUI Qt 6**: ROM de NES na entrada, ROM
+   interrupções + LY) e testes de ponta a ponta que geram o `.gbc` de
+   programas sintéticos, executam no simulador e conferem RAM, VRAM,
+   OAM e contadores de quadro, incluindo código traduzido maior que um
+-  banco com retorno pelo despachante, split de rolagem e um **teste
++  banco com retorno pelo despachante, split de rolagem, espera do sprite 0 (incluindo sprite escondido sem hit falso) e um **teste
+   diferencial** que roda um programa pseudo-aleatório de 900 opcodes no
+   interpretador de referência e no código traduzido e exige estado,
+   flags e os 2 KiB de RAM idênticos byte a byte. Precisão aqui não é
+-  negociável. Total atual: **53 testes**.
++  negociável. Total atual: **54 testes**.
+ 
+ **Ainda não funciona / limites honestos**
+ 
+diff --git a/crates/cli/src/main.rs b/crates/cli/src/main.rs
+index 197eb22..719e848 100644
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -10,7 +10,7 @@ use std::path::Path;
+ use std::process::ExitCode;
+ 
+ fn uso() -> &'static str {
+-    "nes2gbc 0.3.0 - recompilador estatico NES -> Game Boy Color\n\
++    "nes2gbc 0.3.1 - recompilador estatico NES -> Game Boy Color\n\
+      \n\
+      USO:\n\
+      \x20 nes2gbc analisar <rom.nes> [--detalhes]\n\
+diff --git a/crates/gerar/src/runtime.rs b/crates/gerar/src/runtime.rs
+index 3435a88..b12192f 100644
+--- a/crates/gerar/src/runtime.rs
++++ b/crates/gerar/src/runtime.rs
+@@ -659,12 +659,19 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
+     m.rotulo("ler_ppu_estado");
+     m.ld_a_mem(PPU_ESTADO);
+     m.ld_r_r(REG_B, REG_A);
+-    // Sprite 0 hit aproximado: renderizando e LY passou do topo do
+-    // sprite 0. Jogos que esperam o bit exato por scanline precisam de
+-    // ajuste por jogo (documentado); o laco de espera termina.
++    // Sprite 0 hit aproximado: BG e sprites ligados (os dois, como no
++    // hardware), sprite 0 dentro da tela e LY passou do topo dele.
++    // Y >= 239 e sprite escondido (o padrao $FF nao pode transbordar
++    // para 0 e gerar hit falso). Jogos que esperam o bit exato por
++    // scanline precisam de ajuste por jogo (documentado); o laco de
++    // espera termina.
+     m.ld_a_mem(PPU_MASCARA);
+     m.and_imm(0x18);
+-    m.jp_cond_rotulo(COND_Z, "ler_ppu_estado_fim");
++    m.cp_imm(0x18);
++    m.jp_cond_rotulo(COND_NZ, "ler_ppu_estado_fim");
++    m.ld_a_mem(OAM_NES);
++    m.cp_imm(239);
++    m.jp_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
+     m.ldh_a_imm(0x44);
+     m.ld_r_r(REG_C, REG_A);
+     m.ld_a_mem(OAM_NES);
+diff --git a/crates/gerar/tests/integracao.rs b/crates/gerar/tests/integracao.rs
+index b835c2a..053cc2d 100644
+--- a/crates/gerar/tests/integracao.rs
++++ b/crates/gerar/tests/integracao.rs
+@@ -334,3 +334,45 @@ fn split_de_rolagem_muda_scx_no_meio_do_quadro() {
+     }
+     assert!(viu_split, "SCX nunca virou 40; ultimo = {}", simulador.ler(0xff43));
+ }
++
++#[test]
++fn espera_sprite0_e_sprite_escondido_nao_gera_hit() {
++    // Padrao classico de HUD fixo: esperar o hit do sprite 0 limpar e
++    // depois setar (BIT $2002 / BVS / BVC). Com sprite 0 em Y=20 o
++    // laco tem que completar a cada quadro e incrementar $10.
++    let montar = |y_sprite0: u8| {
++        montar_rom_nes(
++            &[
++                (0xc000, &[0x78, 0xd8, 0xa2, 0xff, 0x9a]),
++                // Sprite 0 em $0200: Y, tile=5, attr=0, X=30; DMA $4014=2
++                (0xc005, &[0xa9, y_sprite0, 0x8d, 0x00, 0x02, 0xa9, 5, 0x8d, 0x01, 0x02]),
++                (0xc00f, &[0xa9, 0x00, 0x8d, 0x02, 0x02, 0xa9, 30, 0x8d, 0x03, 0x02]),
++                (0xc019, &[0xa9, 0x02, 0x8d, 0x14, 0x40]),
++                // Mascara: BG + sprites ligados
++                (0xc01e, &[0xa9, 0x1e, 0x8d, 0x01, 0x20]),
++                (0xc023, &[0x2c, 0x02, 0x20, 0x70, 0xfb]), // espera hit limpar
++                (0xc028, &[0x2c, 0x02, 0x20, 0x50, 0xfb]), // espera hit setar
++                (0xc02d, &[0xe6, 0x10]),                   // INC $10
++                (0xc02f, &[0x4c, 0x23, 0xc0]),             // JMP $C023
++                (0xc040, &[0x40]),
++            ],
++            0xc040,
++            0xc000,
++            None,
++        )
++    };
++    let simulador = gerar_e_simular(&montar(20), 4_000_000);
++    assert!(
++        simulador.ler(0xc010) > 0,
++        "laco de espera do sprite 0 nunca completou"
++    );
++    // Sprite 0 escondido (Y=$FF, fora da tela): nenhum hit pode ser
++    // gerado, senao um jogo que so espera o hit limpar sai do laco na
++    // hora errada e um que espera setar avanca sem split nenhum.
++    let simulador = gerar_e_simular(&montar(0xff), 4_000_000);
++    assert_eq!(
++        simulador.ler(0xc010),
++        0,
++        "sprite 0 escondido gerou hit falso"
++    );
++}
