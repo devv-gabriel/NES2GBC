@@ -1,0 +1,57 @@
+diff --git a/ferramentas/compilar-tudo.ps1 b/ferramentas/compilar-tudo.ps1
+index 0b69ed0..516bb75 100644
+--- a/ferramentas/compilar-tudo.ps1
++++ b/ferramentas/compilar-tudo.ps1
+@@ -31,8 +31,37 @@ if (-not (Test-Path $cargo)) {
+ if (-not $cargo) {
+     throw "cargo nao encontrado. Instale o Rust pelo rustup (toolchain MSVC) e reabra o PowerShell."
+ }
+-if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+-    throw "cmake nao encontrado no PATH. Instale o CMake ou o Visual Studio com ferramentas C++."
++# O cmake nem sempre esta no PATH: o instalador do Qt traz um em
++# C:\Qt\Tools\CMake_64 e o Visual Studio traz outro dentro da instalacao.
++# Procuramos nos lugares conhecidos antes de desistir.
++$cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
++if (-not $cmake) {
++    $candidatos = @(
++        (Join-Path $QtPrefixo "..\..\Tools\CMake_64\bin\cmake.exe"),
++        "C:\Program Files\CMake\bin\cmake.exe"
++    )
++    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
++    if (Test-Path $vswhere) {
++        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
++        if ($vs) {
++            $candidatos += Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
++        }
++    }
++    foreach ($candidato in $candidatos) {
++        if (Test-Path $candidato) {
++            $cmake = (Resolve-Path $candidato).Path
++            break
++        }
++    }
++}
++if (-not $cmake) {
++    throw "cmake nao encontrado no PATH, no Qt (Tools\CMake_64) nem no Visual Studio. Instale o CMake (cmake.org) ou, no instalador do Qt, marque Qt > Tools > CMake; depois rode de novo."
++}
++Write-Host "cmake: $cmake"
++# O Ninja do Qt, se existir, ajuda o cmake a achar um gerador.
++$ninjaDir = Join-Path $QtPrefixo "..\..\Tools\Ninja"
++if (Test-Path (Join-Path $ninjaDir "ninja.exe")) {
++    $env:PATH = "$((Resolve-Path $ninjaDir).Path);$env:PATH"
+ }
+ if (-not (Test-Path (Join-Path $QtPrefixo "lib\cmake\Qt6\Qt6Config.cmake"))) {
+     throw "Qt 6 nao encontrado em $QtPrefixo (esperado lib\cmake\Qt6\Qt6Config.cmake). Confira -QtPrefixo."
+@@ -41,10 +70,10 @@ if (-not (Test-Path (Join-Path $QtPrefixo "lib\cmake\Qt6\Qt6Config.cmake"))) {
+ Executar "Testando o nucleo Rust" { & $cargo test --offline }
+ Executar "Compilando o nucleo Rust" { & $cargo build --release --offline }
+ Executar "Configurando a GUI Qt 6" {
+-    cmake -S interface-qt -B build-gui -DCMAKE_PREFIX_PATH="$QtPrefixo"
++    & $cmake -S interface-qt -B build-gui -DCMAKE_PREFIX_PATH="$QtPrefixo"
+ }
+ Executar "Compilando a GUI Qt 6" {
+-    cmake --build build-gui --config Release
++    & $cmake --build build-gui --config Release
+ }
+ 
+ New-Item -ItemType Directory -Force dist | Out-Null
