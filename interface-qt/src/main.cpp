@@ -5,11 +5,11 @@
 // `nes2gbc` ao lado da GUI), chamado via QProcess; a interface só coleta
 // caminhos/opções, mostra o relatório e o estado de cada etapa.
 //
-// Estado honesto dos marcos: analisar já funciona (M0/M1). Gerar o .gbc
-// chama o núcleo, que valida e analisa, mas ainda para com erro claro
-// enquanto IR (M2), backend SM83/runtime (M3) e shim de PPU (M4) não
-// existem — nenhum .gbc falso é criado. Quando esses marcos chegarem, o
-// mesmo botão passa a produzir o arquivo, sem mudar a GUI.
+// Estado honesto: analisar e gerar já funcionam para mapper 0 (NROM),
+// com IR, backend SM83, runtime e shim de PPU/joypad. Gerar arquivo não
+// é o mesmo que converter bem: o relatório do núcleo traz um veredito
+// explícito (sem risco conhecido ou COM RISCO, com os motivos), e a GUI
+// mostra esse veredito em vez de declarar sucesso silencioso.
 
 #include <QApplication>
 #include <QCheckBox>
@@ -40,6 +40,11 @@
 #include <functional>
 
 namespace {
+
+// A GUI e o núcleo são versionados juntos; núcleo de outra versão (por
+// exemplo um target/release velho) é recusado com aviso, não usado em
+// silêncio.
+const QString VERSAO_ESPERADA = QStringLiteral("0.4.0");
 
 QString localizar_nucleo() {
     const QString do_ambiente = qEnvironmentVariable("NES2GBC_NUCLEO");
@@ -83,6 +88,9 @@ public:
             "Nesta versão: mapper 0 (NROM), vídeo e joypad funcionais, "
             "som de pulso aproximado."));
         const QString nucleo = localizar_nucleo();
+        if (!nucleo.isEmpty()) {
+            verificar_versao_nucleo(nucleo);
+        }
         if (nucleo.isEmpty()) {
             registrar(QStringLiteral(
                 "AVISO: núcleo Rust (executável nes2gbc) não encontrado ao lado "
@@ -96,6 +104,9 @@ public:
 
     void definir_entrada(const QString &caminho) {
         campo_entrada_->setText(caminho);
+        // Trocar a entrada invalida a saída manual anterior: o segundo
+        // jogo não pode mirar o .gbc do primeiro.
+        saida_manual_ = false;
         sugerir_saida();
         atualizar_etapas(false, false);
     }
@@ -135,7 +146,30 @@ private:
     QPlainTextEdit *relatorio_ = nullptr;
     QLabel *etapas_ = nullptr;
     QProcess *processo_ = nullptr;
+    QTimer *temporizador_ = nullptr;
     bool saida_manual_ = false;
+    bool processo_encerrado_ = false;
+
+    void verificar_versao_nucleo(const QString &nucleo) {
+        QProcess processo;
+        processo.start(nucleo, {QStringLiteral("versao")});
+        if (!processo.waitForFinished(3000)) {
+            processo.kill();
+            registrar(QStringLiteral(
+                "AVISO: o núcleo não respondeu ao comando versao em 3 s; "
+                "ele pode ser antigo ou estar travado: ") + nucleo);
+            return;
+        }
+        const QString saida =
+            QString::fromUtf8(processo.readAllStandardOutput()).trimmed();
+        if (saida != QStringLiteral("nes2gbc ") + VERSAO_ESPERADA) {
+            registrar(QStringLiteral(
+                "AVISO: versão do núcleo diferente da GUI. Esperado nes2gbc %1, "
+                "o executável respondeu: %2 (%3). Recompile tudo com o script "
+                "em ferramentas/ para não misturar versões.")
+                          .arg(VERSAO_ESPERADA, saida.isEmpty() ? QStringLiteral("(nada)") : saida, nucleo));
+        }
+    }
 
     void montar_interface() {
         auto *central = new QWidget(this);
@@ -205,7 +239,7 @@ private:
 
         opcao_detalhes_ = new QCheckBox(
             QStringLiteral("Relatório detalhado (funções, blocos e instruções)"), grupo);
-        opcao_detalhes_->setChecked(true);
+        opcao_detalhes_->setChecked(false);
         grade->addWidget(opcao_detalhes_);
         raiz->addWidget(grupo);
 
@@ -301,6 +335,9 @@ private:
             return;
         }
         const QString nucleo = localizar_nucleo();
+        if (!nucleo.isEmpty()) {
+            verificar_versao_nucleo(nucleo);
+        }
         if (nucleo.isEmpty()) {
             QMessageBox::critical(
                 this, QStringLiteral("nes2gbc"),
@@ -316,13 +353,57 @@ private:
         statusBar()->showMessage(titulo + QStringLiteral("…"));
 
         processo_ = new QProcess(this);
+        processo_encerrado_ = false;
         processo_->setProcessChannelMode(QProcess::MergedChannels);
+        temporizador_ = new QTimer(this);
+        temporizador_->setSingleShot(true);
+        temporizador_->setInterval(120000);
+        connect(temporizador_, &QTimer::timeout, this, [this] {
+            if (processo_ != nullptr) {
+                registrar(QStringLiteral(
+                    "[erro] o núcleo passou de 120 s e foi encerrado; "
+                    "a conversão pode estar travada."));
+                processo_->kill();
+            }
+        });
+        temporizador_->start();
+        connect(processo_, &QProcess::errorOccurred, this,
+                [this, ao_terminar](QProcess::ProcessError erro) {
+                    if (erro != QProcess::FailedToStart || processo_encerrado_) {
+                        return;
+                    }
+                    processo_encerrado_ = true;
+                    if (temporizador_ != nullptr) {
+                        temporizador_->stop();
+                        temporizador_->deleteLater();
+                        temporizador_ = nullptr;
+                    }
+                    registrar(QStringLiteral(
+                        "[erro] não consegui iniciar o núcleo (DLL, permissão "
+                        "ou executável inválido)."));
+                    processo_->deleteLater();
+                    processo_ = nullptr;
+                    botao_analisar_->setEnabled(true);
+                    botao_gerar_->setEnabled(true);
+                    botao_teste_->setEnabled(true);
+                    statusBar()->showMessage(QStringLiteral("Núcleo não iniciou"));
+                    ao_terminar(false);
+                });
         connect(processo_, &QProcess::readyReadStandardOutput, this, [this] {
             relatorio_->appendPlainText(
                 QString::fromUtf8(processo_->readAllStandardOutput()).trimmed());
         });
         connect(processo_, &QProcess::finished, this,
                 [this, ao_terminar](int codigo, QProcess::ExitStatus estado) {
+                    if (processo_encerrado_) {
+                        return;
+                    }
+                    processo_encerrado_ = true;
+                    if (temporizador_ != nullptr) {
+                        temporizador_->stop();
+                        temporizador_->deleteLater();
+                        temporizador_ = nullptr;
+                    }
                     const bool sucesso =
                         estado == QProcess::NormalExit && codigo == 0;
                     processo_->deleteLater();

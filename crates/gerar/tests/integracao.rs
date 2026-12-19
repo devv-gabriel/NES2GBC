@@ -132,7 +132,14 @@ fn video_paleta_nametable_e_oam() {
     // Tile convertido: linha 0 = plano0 $FF, plano1 $00.
     assert_eq!(simulador.ler(0x8000 + 0x24 * 16), 0xff);
     assert_eq!(simulador.ler(0x8000 + 0x24 * 16 + 1), 0x00);
-    // OAM convertida: Y=20+17, X=30+8, tile=5.
+    // OAM convertida: Y=20+17, X=30+8, tile=5. Leitura de OAM so e
+    // valida fora dos modos 2/3: avanca ate o VBlank, como no hardware.
+    for _ in 0..200_000 {
+        if simulador.ler(0xff44) >= 144 {
+            break;
+        }
+        simulador.passo().unwrap();
+    }
     assert_eq!(simulador.ler(0xfe00), 37);
     assert_eq!(simulador.ler(0xfe01), 38);
     assert_eq!(simulador.ler(0xfe02), 5);
@@ -374,5 +381,44 @@ fn espera_sprite0_e_sprite_escondido_nao_gera_hit() {
         simulador.ler(0xc010),
         0,
         "sprite 0 escondido gerou hit falso"
+    );
+}
+
+#[test]
+fn nrom_16k_salto_indireto_para_espelho_baixo() {
+    // Antarctic Adventure e NROM-128: PRG 16 KiB espelhada em
+    // $8000-$BFFF e $C000-$FFFF. Salto indireto para $8xxx tem que
+    // encontrar o codigo canonizado na janela alta, nao cair na
+    // armadilha do despachante.
+    let mut prg = vec![0u8; 16 * 1024];
+    // RESET $8000: JSR $8020 (descobre a rotina); LDA #$20; STA $10;
+    // LDA #$80; STA $11; JMP ($0010) -> $8020 pela janela baixa.
+    prg[0x0000..0x000f].copy_from_slice(&[
+        0x20, 0x20, 0x80, // JSR $8020
+        0xa9, 0x20, 0x85, 0x10, // LDA #$20; STA $10
+        0xa9, 0x80, 0x85, 0x11, // LDA #$80; STA $11
+        0x6c, 0x10, 0x00, // JMP ($0010)
+        0xea,
+    ]);
+    // Rotina $8020: INC $12; RTS. Chamada direta e depois via indireto:
+    // $12 tem que chegar a 2.
+    prg[0x0020..0x0024].copy_from_slice(&[0xe6, 0x12, 0x60, 0x40]);
+    let base = prg.len() - 6;
+    prg[base..base + 2].copy_from_slice(&0x8023u16.to_le_bytes()); // NMI -> RTI
+    prg[base + 2..base + 4].copy_from_slice(&0x8000u16.to_le_bytes()); // RESET
+    prg[base + 4..base + 6].copy_from_slice(&0x8023u16.to_le_bytes());
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"NES\x1a");
+    bytes.push(1); // PRG 16 KiB
+    bytes.push(1); // CHR 8 KiB
+    bytes.push(0x01); // espelhamento vertical
+    bytes.extend_from_slice(&[0; 9]);
+    bytes.extend_from_slice(&prg);
+    bytes.extend_from_slice(&vec![0u8; 8 * 1024]);
+    let simulador = gerar_e_simular(&bytes, 600_000);
+    assert_eq!(
+        simulador.ler(0xc012),
+        2,
+        "salto indireto para o espelho baixo nao executou a rotina"
     );
 }

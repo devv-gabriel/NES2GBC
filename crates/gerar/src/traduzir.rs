@@ -181,9 +181,15 @@ fn definir_flag(m: &mut Montador, mascara: u8, ligar: bool) {
 pub fn traduzir(m: &mut Montador, ctx: &Contexto, instrucao: &InstrucaoIr) {
     let local = instrucao.local;
     let original = instrucao.original;
-    // Fronteira do opcode: NMI/video sao aplicados aqui.
+    // Fronteira do opcode barata: so chama a rotina se houver VBlank
+    // pendente. O caminho comum custa ld/or/jr, nao call+retorno.
+    let rotulo_sem_nmi = m.rotulo_local("sem_nmi");
+    m.ld_a_mem(NMI_PENDENTE);
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_Z, &rotulo_sem_nmi);
     m.ld_hl_imm(local.endereco);
     chamar(m, ctx, "verificar_interrupcao");
+    m.rotulo(&rotulo_sem_nmi);
 
     let seguinte = proximo_endereco(instrucao);
     let cair_para_seguinte = |m: &mut Montador| {

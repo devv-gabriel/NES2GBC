@@ -1,4 +1,9 @@
+# Compilacao Rust e GUI Qt
 /target
+/build-gui
+/dist
+
+# ROMs nunca entram no repositorio
 *.nes
 *.gbc
 *.bps

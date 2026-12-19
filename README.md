@@ -9,7 +9,22 @@ O desenho completo está em [`docs/arquitetura.md`](docs/arquitetura.md).
 A interface principal é a **GUI Qt 6**: ROM de NES na entrada, ROM
 `.gbc` na saída.
 
-## Estado atual: 0.3.1 (M0–M4 para NROM, multi-banco; alvo: Antarctic Adventure)
+## Estado atual: 0.4.0 (M0–M4 para NROM, multi-banco; alvo: Antarctic Adventure)
+
+A 0.4.0 saiu de uma auditoria completa (tempo, vídeo, CPU/descoberta e
+build) depois de tela preta/branca e velocidade estranha num jogo real.
+Correções: despachante conhece o espelho de 16 KiB do NROM-128; tabelas
+de salto são seguidas e `JMP` indireto com ponteiro constante é
+resolvido; apresentação sem escrita em VRAM durante o desenho (janela
+preparada em buffer WRAM e transferida por GDMA no VBlank, OAM por DMA
+`FF46`, dirty granular — rolagem fina não recopia a janela); BG
+desligado mostra a cor de fundo, não branco; NMI é contador (quadros
+não coalescem), ligar NMI no VBlank dispara na hora, fronteira de
+opcode barata; sprite 0 em escala 144/240 com latch; simulador fiel
+(bloqueia VRAM/OAM/paleta por modo, HDMA com tempo, RAM externa com
+enable/banco); relatório com veredito explícito de risco; build limpo
+com deploy verificado. Sem precisão de ciclos do NES: o ritmo é o do
+código traduzido limitado pelos quadros, não o do hardware.
 
 **Funciona hoje**
 

@@ -223,7 +223,10 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(NMI_PENDENTE);
     m.or_r(REG_A);
     m.ret_cond(COND_Z);
-    m.xor_r(REG_A);
+    // Contador, nao booleano: VBlanks que passam durante aplicar_video
+    // nao coalescem; sao entregues um a um (catch-up), sem perder
+    // quadros de logica/musica silenciosamente.
+    m.dec_r(REG_A);
     m.ld_mem_a(NMI_PENDENTE);
     m.push_hl();
     m.call_rotulo("aplicar_video");
@@ -249,10 +252,17 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     // Vetor de VBlank do GBC aponta para ca (preenchido no layout).
     m.rotulo("rotina_vblank");
     m.push_af();
-    m.ld_r_imm(REG_A, 1);
+    m.ld_a_mem(NMI_PENDENTE);
+    m.cp_imm(4);
+    m.jp_cond_rotulo(COND_NC, "vblank_contador_cheio");
+    m.inc_r(REG_A);
     m.ld_mem_a(NMI_PENDENTE);
+    m.rotulo("vblank_contador_cheio");
+    m.ld_a_mem(VBLANK_TOTAL);
+    m.inc_r(REG_A);
+    m.ld_mem_a(VBLANK_TOTAL);
     m.ld_r_imm(REG_A, 0x80);
-    m.ld_mem_a(PPU_ESTADO);
+    m.ld_mem_a(PPU_ESTADO); // vblank setado, sprite 0 limpo
     m.pop_af();
     m.reti();
 }
@@ -370,6 +380,19 @@ fn montar_despachante(m: &mut Montador, config: ConfigRuntime) {
     m.jp_rotulo("despachar_segmento");
     m.rotulo("despachar_nao_achou");
     m.pop_hl();
+    // Espelho de 16K: destino em $8000-$BFFF pode estar traduzido na
+    // janela alta $C000-$FFFF (canonizacao da descoberta). Tenta de novo
+    // com o bit 14 ligado; se ja estava na janela alta, e armadilha.
+    m.ld_r_r(REG_A, REG_H);
+    m.cp_imm(0x80);
+    m.jp_cond_rotulo(COND_C, "despachar_armadilha");
+    m.cp_imm(0xc0);
+    m.jp_cond_rotulo(COND_NC, "despachar_armadilha");
+    m.ld_r_r(REG_A, REG_H);
+    m.or_imm(0x40);
+    m.ld_r_r(REG_H, REG_A);
+    m.jp_rotulo("despachar");
+    m.rotulo("despachar_armadilha");
     m.ld_r_r(REG_A, REG_H);
     m.ld_mem_a(TEMP2);
     m.ld_r_r(REG_A, REG_L);
@@ -638,7 +661,8 @@ fn montar_memoria(m: &mut Montador, config: ConfigRuntime) {
     m.inc_hl();
     m.dec_r(REG_B);
     m.jp_cond_rotulo(COND_NZ, "dma_laco");
-    m.ld_r_imm(REG_A, 1);
+    m.ld_a_mem(VIDEO_SUJO);
+    m.or_imm(0x01);
     m.ld_mem_a(VIDEO_SUJO);
     m.ret();
 }
@@ -672,15 +696,40 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(OAM_NES);
     m.cp_imm(239);
     m.jp_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
-    m.ldh_a_imm(0x44);
-    m.ld_r_r(REG_C, REG_A);
+    // Limiar em linhas do GBC: (Y+1) * 144/240 = (Y+1)*3/5. Sem a
+    // escala, o hit disparava a ~60% da posicao pretendida.
     m.ld_a_mem(OAM_NES);
     m.inc_r(REG_A);
-    m.cp_r(REG_C);
-    m.jp_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
+    m.ld_r_r(REG_C, REG_A);
+    m.add_a_r(REG_C);
+    m.add_a_r(REG_C); // A = (Y+1)*3 (pode passar de 255: usa carry)
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.jp_cond_rotulo(COND_NC, "sprite0_sem_carry");
+    m.ld_r_imm(REG_D, 1);
+    m.rotulo("sprite0_sem_carry");
+    // Divide DC por 5 subtraindo; quociente em E (maximo 144).
+    m.ld_r_imm(REG_E, 0);
+    m.rotulo("sprite0_divide");
     m.ld_r_r(REG_A, REG_C);
-    m.cp_imm(240);
+    m.sub_imm(5);
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_r_r(REG_A, REG_D);
+    m.sbc_a_imm(0);
+    m.ld_r_r(REG_D, REG_A);
+    m.jp_cond_rotulo(COND_C, "sprite0_limiar_pronto");
+    m.inc_r(REG_E);
+    m.jp_rotulo("sprite0_divide");
+    m.rotulo("sprite0_limiar_pronto");
+    m.ldh_a_imm(0x44); // LY
+    m.cp_r(REG_E);
+    m.jp_cond_rotulo(COND_C, "ler_ppu_estado_fim");
+    m.cp_imm(144);
     m.jp_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
+    // Latch: fica setado ate o inicio do proximo quadro.
+    m.ld_a_mem(PPU_ESTADO);
+    m.or_imm(0x40);
+    m.ld_mem_a(PPU_ESTADO);
     m.ld_r_r(REG_A, REG_B);
     m.or_imm(0x40);
     m.ld_r_r(REG_B, REG_A);
@@ -886,8 +935,24 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_Z, "escrever_ppu_dados");
     m.ret();
     m.rotulo("escrever_ppu_ctrl");
+    m.ld_a_mem(PPU_CTRL);
+    m.ld_r_r(REG_B, REG_A);
     m.ld_a_mem(TEMP1);
     m.ld_mem_a(PPU_CTRL);
+    // Ligar o NMI (bit7 0->1) durante o VBlank dispara na hora, como
+    // no hardware; nao espera o proximo quadro.
+    m.bit_r(7, REG_A);
+    m.jp_cond_rotulo(COND_Z, "ctrl_sem_nmi_novo");
+    m.ld_r_r(REG_A, REG_B);
+    m.bit_r(7, REG_A);
+    m.jp_cond_rotulo(COND_NZ, "ctrl_sem_nmi_novo");
+    m.ld_a_mem(PPU_ESTADO);
+    m.bit_r(7, REG_A);
+    m.jp_cond_rotulo(COND_Z, "ctrl_sem_nmi_novo");
+    m.ld_a_mem(NMI_PENDENTE);
+    m.inc_r(REG_A);
+    m.ld_mem_a(NMI_PENDENTE);
+    m.rotulo("ctrl_sem_nmi_novo");
     m.call_rotulo("aplicar_rolagem_imediata");
     m.jp_rotulo("video_sujo_e_volta");
     m.rotulo("escrever_ppu_mascara");
@@ -917,14 +982,14 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_imm(REG_A, 1);
     m.ld_mem_a(PPU_ALTERNANCIA);
     m.call_rotulo("aplicar_rolagem_imediata");
-    m.jp_rotulo("video_sujo_e_volta");
+    m.jp_rotulo("video_rolagem_suja_e_volta");
     m.rotulo("rolagem_y");
     m.ld_a_mem(TEMP1);
     m.ld_mem_a(ROLAGEM_Y);
     m.xor_r(REG_A);
     m.ld_mem_a(PPU_ALTERNANCIA);
     m.call_rotulo("aplicar_rolagem_imediata");
-    m.jp_rotulo("video_sujo_e_volta");
+    m.jp_rotulo("video_rolagem_suja_e_volta");
     m.rotulo("escrever_ppu_endereco");
     m.ld_a_mem(PPU_ALTERNANCIA);
     m.or_r(REG_A);
@@ -942,7 +1007,13 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(PPU_ALTERNANCIA);
     m.ret();
     m.rotulo("video_sujo_e_volta");
-    m.ld_r_imm(REG_A, 1);
+    m.ld_a_mem(VIDEO_SUJO);
+    m.or_imm(0x01);
+    m.ld_mem_a(VIDEO_SUJO);
+    m.ret();
+    m.rotulo("video_rolagem_suja_e_volta");
+    m.ld_a_mem(VIDEO_SUJO);
+    m.or_imm(0x02);
     m.ld_mem_a(VIDEO_SUJO);
     m.ret();
 
@@ -978,7 +1049,8 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(TEMP1);
     m.ld_r_r(REG_HL, REG_A);
     m.rotulo("escrever_dados_fim");
-    m.ld_r_imm(REG_A, 1);
+    m.ld_a_mem(VIDEO_SUJO);
+    m.or_imm(0x01);
     m.ld_mem_a(VIDEO_SUJO);
     m.jp_rotulo("incrementar_endereco_ppu");
 }
@@ -1000,25 +1072,13 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(VIDEO_SUJO);
     m.or_r(REG_A);
     m.ret_cond(COND_Z);
+    m.ld_mem_a(VIDEO_SUJO_ATUAL);
     m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_SUJO);
-    // Desliga a LCD durante a copia: em hardware/emulador fiel, escrita
-    // em VRAM/OAM/paleta durante o desenho e ignorada, e a copia da
-    // janela nao cabe no VBlank. Sem isto a tela fica preta fora do
-    // simulador. Religa no fim com o LCDC calculado abaixo.
-    m.ldh_a_imm(0x40);
-    m.and_imm(0x7f);
-    m.ldh_imm_a(0x40);
-    // LCDC: ligado, tiles $8000, mapa $9800; BG/sprites pela mascara;
-    // sprite 8x16 pelo ctrl bit5.
-    m.ld_r_imm(REG_B, 0x90);
-    m.ld_a_mem(PPU_MASCARA);
-    m.bit_r(3, REG_A);
-    m.jp_cond_rotulo(COND_Z, "video_sem_bg");
-    m.ld_r_r(REG_A, REG_B);
-    m.or_imm(0x01);
-    m.ld_r_r(REG_B, REG_A);
-    m.rotulo("video_sem_bg");
+    // LCDC: ligado, tiles $8000, mapa $9800, BG sempre ligado no GBC
+    // (BG desligado no NES vira cor de fundo via paleta, nao branco);
+    // sprites pela mascara; sprite 8x16 pelo ctrl bit5.
+    m.ld_r_imm(REG_B, 0x91);
     m.ld_a_mem(PPU_MASCARA);
     m.bit_r(4, REG_A);
     m.jp_cond_rotulo(COND_Z, "video_sem_sprites");
@@ -1034,7 +1094,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_B, REG_A);
     m.rotulo("video_sprite_8x8");
     m.ld_r_r(REG_A, REG_B);
-    m.ld_mem_a(LCDC_SALVO);
+    m.ldh_imm_a(0x40);
     // Rolagem fina; a parte grossa ja foi para a copia da janela.
     m.ld_a_mem(PPU_CTRL);
     m.bit_r(0, REG_A);
@@ -1047,6 +1107,17 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(ROLAGEM_Y);
     m.and_imm(0x07);
     m.ldh_imm_a(0x42);
+    // So rolagem mudou: SCX/SCY bastam, sem recopiar a janela inteira.
+    // A origem em tiles continua a da base enquanto o jogo nao cruzar
+    // um tile; cruzando, a proxima escrita estrutural recopiar. Para
+    // nao perder o cruzamento, comparamos a origem com a base.
+    m.ld_a_mem(VIDEO_SUJO_ATUAL);
+    m.bit_r(0, REG_A);
+    m.jp_cond_rotulo(COND_NZ, "video_completo");
+    m.call_rotulo("origem_mudou");
+    m.or_r(REG_A);
+    m.ret_cond(COND_Z);
+    m.rotulo("video_completo");
     // Registra a rolagem total desta copia: e a base do split de meio
     // de quadro (HUD fixo + area rolando, via sprite 0 ou temporizacao).
     m.ld_a_mem(ROLAGEM_X);
@@ -1080,16 +1151,121 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.rotulo("video_base_y_pronta");
     m.call_rotulo("aplicar_paletas");
     m.call_rotulo("aplicar_oam");
+    // Janela: prepara no buffer WRAM durante o quadro visivel e
+    // transfere por GDMA no VBlank seguinte. Escrita direta em VRAM
+    // durante o desenho e ignorada no hardware; desligar a LCD
+    // deixava a tela branca; HDMA HBlank com espera travava o jogo.
     m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_MODO);
     m.call_rotulo("copiar_janela");
+    m.call_rotulo("esperar_proximo_vblank");
+    m.xor_r(REG_A);
+    m.call_rotulo("transferir_janela_gdma");
     m.ld_r_imm(REG_A, 1);
     m.ld_mem_a(VIDEO_MODO);
     m.call_rotulo("copiar_janela");
+    m.call_rotulo("esperar_proximo_vblank");
+    m.ld_r_imm(REG_A, 1);
+    m.call_rotulo("transferir_janela_gdma");
     m.xor_r(REG_A);
     m.ldh_imm_a(0x4f);
-    m.ld_a_mem(LCDC_SALVO);
-    m.ldh_imm_a(0x40);
+    m.ret();
+
+    // Espera o contador de VBlank avancar (HALT, sem busy-wait).
+    m.rotulo("esperar_proximo_vblank");
+    m.ld_a_mem(VBLANK_TOTAL);
+    m.ld_r_r(REG_B, REG_A);
+    m.rotulo("esperar_vblank_laco");
+    m.halt();
+    m.ld_a_mem(VBLANK_TOTAL);
+    m.cp_r(REG_B);
+    m.jp_cond_rotulo(COND_Z, "esperar_vblank_laco");
+    m.ret();
+
+    // transferir_janela_gdma: A = banco VRAM destino (0 tiles, 1 attrs).
+    m.rotulo("transferir_janela_gdma");
+    m.ldh_imm_a(0x4f);
+    m.ld_r_imm(REG_A, (JANELA_BUFFER >> 8) as u8);
+    m.ldh_imm_a(0x51);
+    m.xor_r(REG_A);
+    m.ldh_imm_a(0x52);
+    m.ld_r_imm(REG_A, 0x18);
+    m.ldh_imm_a(0x53);
+    m.xor_r(REG_A);
+    m.ldh_imm_a(0x54);
+    m.ld_r_imm(REG_A, 63); // GDMA, 64 blocos de 16 bytes
+    m.ldh_imm_a(0x55);
+    m.ret();
+
+    // origem_mudou: A=1 se a origem em tiles da rolagem atual difere da
+    // base da ultima copia; A=0 se SCX/SCY finos bastam.
+    m.rotulo("origem_mudou");
+    // X: (ctrl0*32 + ROLAGEM_X/8) vs BASE_X/8
+    m.ld_a_mem(ROLAGEM_X);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(PPU_CTRL);
+    m.bit_r(0, REG_A);
+    m.jp_cond_rotulo(COND_Z, "origem_x_pronto");
+    m.ld_r_r(REG_A, REG_B);
+    m.add_a_imm(32);
+    m.ld_r_r(REG_B, REG_A);
+    m.rotulo("origem_x_pronto");
+    m.ld_a_mem(ROLAGEM_BASE_X);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_a_mem(ROLAGEM_BASE_X + 1);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_Z, "origem_x_compara");
+    m.ld_r_r(REG_A, REG_C);
+    m.add_a_imm(32);
+    m.ld_r_r(REG_C, REG_A);
+    m.rotulo("origem_x_compara");
+    m.ld_r_r(REG_A, REG_B);
+    m.cp_r(REG_C);
+    m.jp_cond_rotulo(COND_NZ, "origem_mudou_sim");
+    // Y: (ctrl1*30 + Yef/8) vs BASE_Y/8
+    m.ld_a_mem(ROLAGEM_Y);
+    m.cp_imm(240);
+    m.jp_cond_rotulo(COND_C, "origem_y_ok");
+    m.xor_r(REG_A);
+    m.rotulo("origem_y_ok");
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(PPU_CTRL);
+    m.bit_r(1, REG_A);
+    m.jp_cond_rotulo(COND_Z, "origem_y_pronto");
+    m.ld_r_r(REG_A, REG_B);
+    m.add_a_imm(30);
+    m.ld_r_r(REG_B, REG_A);
+    m.rotulo("origem_y_pronto");
+    m.ld_a_mem(ROLAGEM_BASE_Y + 1);
+    m.ld_r_r(REG_D, REG_A);
+    m.ld_a_mem(ROLAGEM_BASE_Y);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_r_r(REG_A, REG_D);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_Z, "origem_y_compara");
+    m.ld_r_r(REG_A, REG_C);
+    m.add_a_imm(32);
+    m.ld_r_r(REG_C, REG_A);
+    m.rotulo("origem_y_compara");
+    m.ld_r_r(REG_A, REG_B);
+    m.cp_r(REG_C);
+    m.jp_cond_rotulo(COND_NZ, "origem_mudou_sim");
+    m.xor_r(REG_A);
+    m.ret();
+    m.rotulo("origem_mudou_sim");
+    m.ld_r_imm(REG_A, 1);
     m.ret();
 
     // Split de rolagem: escrita em $2000/$2005 durante o quadro visivel
@@ -1156,6 +1332,18 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.rotulo("paleta_grupo");
     m.ld_r_imm(REG_C, 4);
     m.rotulo("paleta_cor");
+    // BG desligado no NES mostra a cor universal; no GBC mantemos o BG
+    // ligado e forcamos a paleta de fundo para o backdrop (nada de
+    // tela branca). Grupo de fundo tem TEMP2 = byte baixo de PALETA.
+    m.ld_a_mem(TEMP2);
+    m.cp_imm((PALETA & 0xff) as u8);
+    m.jp_cond_rotulo(COND_NZ, "paleta_cor_sem_backdrop");
+    m.ld_a_mem(PPU_MASCARA);
+    m.bit_r(3, REG_A);
+    m.jp_cond_rotulo(COND_NZ, "paleta_cor_sem_backdrop");
+    m.ld_a_mem(PALETA);
+    m.jp_rotulo("paleta_cor_pronta");
+    m.rotulo("paleta_cor_sem_backdrop");
     m.ld_r_r(REG_A, REG_C);
     m.cp_imm(4);
     m.jp_cond_rotulo(COND_NZ, "paleta_cor_normal");
@@ -1205,7 +1393,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // (politica documentada: primeiros 40 na ordem da OAM).
     m.rotulo("aplicar_oam");
     m.ld_hl_imm(OAM_NES);
-    m.ld_de_imm(0xfe00);
+    m.ld_de_imm(OAM_BUFFER_GBC);
     m.ld_r_imm(REG_B, 40);
     m.rotulo("oam_sprite");
     m.ld_r_r(REG_A, REG_HL); // Y do NES
@@ -1223,6 +1411,9 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_A, REG_HL); // X
     m.inc_hl();
     m.add_a_imm(8);
+    m.jp_cond_rotulo(COND_NC, "oam_x_ok");
+    m.xor_r(REG_A); // X>=248: fora pela direita, nao reaparece a esquerda
+    m.rotulo("oam_x_ok");
     m.push_af();
     // Monta atributo GBC a partir de C.
     m.ld_r_r(REG_A, REG_C);
@@ -1295,6 +1486,10 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.rotulo("oam_proximo");
     m.dec_r(REG_B);
     m.jp_cond_rotulo(COND_NZ, "oam_sprite");
+    // DMA FF46 do buffer convertido para a OAM (nunca byte a byte em
+    // FE00 durante o desenho).
+    m.ld_r_imm(REG_A, (OAM_BUFFER_GBC >> 8) as u8);
+    m.ldh_imm_a(0x46);
     m.ret();
 
     montar_copiar_janela(m, config);
@@ -1343,15 +1538,19 @@ fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_B, REG_A);
     m.rotulo("janela_y_pronto");
     m.ld_r_r(REG_A, REG_B);
+    m.cp_imm(altura);
+    m.jp_cond_rotulo(COND_C, "janela_y0_ok");
+    m.sub_imm(altura);
+    m.rotulo("janela_y0_ok");
     m.ld_mem_a(VIDEO_Y0);
     // Banco VRAM pelo modo e banco WRAM da sombra.
     m.ld_a_mem(VIDEO_MODO);
     m.ldh_imm_a(0x4f);
     m.ld_r_imm(REG_A, BANCO_WRAM_VIDEO);
     m.ldh_imm_a(0x70);
-    m.ld_r_imm(REG_A, 0x00);
+    m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_DESTINO);
-    m.ld_r_imm(REG_A, 0x98);
+    m.ld_r_imm(REG_A, (JANELA_BUFFER >> 8) as u8);
     m.ld_mem_a(VIDEO_DESTINO + 1);
     m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_LINHA);
@@ -1368,18 +1567,147 @@ fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(VIDEO_Y);
     m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_COLUNA);
-    m.rotulo("janela_coluna");
+    // Tiles copiam por trechos contiguos da sombra (rapido o bastante
+    // para a LCD nao ficar desligada tempo demais); atributos vao tile
+    // a tile com cache do par que compartilha o mesmo quadrante.
+    m.ld_a_mem(VIDEO_MODO);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_NZ, "janela_coluna_atributo");
+    m.rotulo("janela_trecho");
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.cp_imm(32);
+    m.jp_cond_rotulo(COND_NC, "janela_linha_pronta");
+    // X virtual da coluna atual, com wrap na largura.
     m.ld_a_mem(VIDEO_X0);
     m.ld_r_r(REG_B, REG_A);
     m.ld_a_mem(VIDEO_COLUNA);
     m.add_a_r(REG_B);
     m.cp_imm(largura);
-    m.jp_cond_rotulo(COND_C, "janela_x_wrap_ok");
+    m.jp_cond_rotulo(COND_C, "janela_trecho_x_ok");
     m.sub_imm(largura);
-    m.rotulo("janela_x_wrap_ok");
+    m.rotulo("janela_trecho_x_ok");
     m.ld_mem_a(VIDEO_X);
+    // Tamanho do trecho: ate o fim da linha ou da nametable.
+    m.and_imm(0x1f);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_r_imm(REG_A, 32);
+    m.sub_r(REG_B);
+    m.ld_r_r(REG_B, REG_A); // B = tiles ate o fim da nametable
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_r_imm(REG_A, 32);
+    m.sub_r(REG_C); // A = tiles ate o fim da linha
+    m.cp_r(REG_B);
+    m.jp_cond_rotulo(COND_C, "janela_trecho_tamanho_ok");
+    m.ld_r_r(REG_A, REG_B);
+    m.rotulo("janela_trecho_tamanho_ok");
+    m.ld_mem_a(VIDEO_RESTO);
+    // Fonte: HL = $D000 + fisica*$400 + (Y%30)*32 + (X&31).
+    // janela_byte com VIDEO_MODO=0 devolve o tile, mas precisamos do
+    // endereco: recalculamos a fisica aqui.
+    match config.espelhamento {
+        Espelhamento::Horizontal => {
+            m.ld_a_mem(VIDEO_Y);
+            m.cp_imm(30);
+            m.ld_r_imm(REG_A, 0);
+            m.jp_cond_rotulo(COND_C, "janela_trecho_fisica");
+            m.ld_r_imm(REG_A, 1);
+        }
+        Espelhamento::Vertical => {
+            m.ld_a_mem(VIDEO_X);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.and_imm(0x01);
+        }
+        Espelhamento::QuatroTelas => {
+            m.ld_a_mem(VIDEO_Y);
+            m.cp_imm(30);
+            m.ld_r_imm(REG_B, 0);
+            m.jp_cond_rotulo(COND_C, "janela_trecho_quatro_x");
+            m.ld_r_imm(REG_B, 2);
+            m.rotulo("janela_trecho_quatro_x");
+            m.ld_a_mem(VIDEO_X);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.and_imm(0x01);
+            m.add_a_r(REG_B);
+        }
+    }
+    m.rotulo("janela_trecho_fisica");
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.add_a_imm(0xd0);
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_r_imm(REG_L, 0);
+    m.ld_a_mem(VIDEO_Y);
+    m.cp_imm(30);
+    m.jp_cond_rotulo(COND_C, "janela_trecho_y_ok");
+    m.sub_imm(30);
+    m.rotulo("janela_trecho_y_ok");
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    for _ in 0..5 {
+        m.sla_r(REG_E);
+        m.rl_r(REG_D);
+    }
+    m.add_hl_de();
+    m.ld_a_mem(VIDEO_X);
+    m.and_imm(0x1f);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.add_hl_de();
+    // Destino em DE.
+    m.ld_a_mem(VIDEO_DESTINO);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_a_mem(VIDEO_DESTINO + 1);
+    m.ld_r_r(REG_D, REG_A);
+    m.ld_a_mem(VIDEO_RESTO);
+    m.ld_r_r(REG_B, REG_A);
+    m.rotulo("janela_trecho_copia");
+    m.ld_a_hl_mais();
+    m.ld_de_a();
+    m.inc_de();
+    m.dec_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "janela_trecho_copia");
+    m.ld_r_r(REG_A, REG_E);
+    m.ld_mem_a(VIDEO_DESTINO);
+    m.ld_r_r(REG_A, REG_D);
+    m.ld_mem_a(VIDEO_DESTINO + 1);
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(VIDEO_RESTO);
+    m.add_a_r(REG_B);
+    m.ld_mem_a(VIDEO_COLUNA);
+    m.jp_rotulo("janela_trecho");
+    // Atributos: tile a tile, reusando o quadrante no X impar.
+    m.rotulo("janela_coluna_atributo");
+    m.ld_a_mem(VIDEO_X0);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.add_a_r(REG_B);
+    m.cp_imm(largura);
+    m.jp_cond_rotulo(COND_C, "janela_atributo_x_ok");
+    m.sub_imm(largura);
+    m.rotulo("janela_atributo_x_ok");
+    m.ld_mem_a(VIDEO_X);
+    m.bit_r(0, REG_A);
+    m.jp_cond_rotulo(COND_Z, "janela_atributo_calcula");
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_NZ, "janela_atributo_cache");
+    m.rotulo("janela_atributo_calcula");
     m.call_rotulo("janela_byte");
-    // Escreve em [VIDEO_DESTINO] e avanca.
+    m.ld_mem_a(VIDEO_CACHE_ATRIBUTO);
+    m.jp_rotulo("janela_atributo_escreve");
+    m.rotulo("janela_atributo_cache");
+    m.ld_a_mem(VIDEO_CACHE_ATRIBUTO);
+    m.rotulo("janela_atributo_escreve");
     m.ld_r_r(REG_B, REG_A);
     m.ld_a_mem(VIDEO_DESTINO);
     m.ld_r_r(REG_L, REG_A);
@@ -1395,7 +1723,8 @@ fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
     m.inc_r(REG_A);
     m.ld_mem_a(VIDEO_COLUNA);
     m.cp_imm(32);
-    m.jp_cond_rotulo(COND_NZ, "janela_coluna");
+    m.jp_cond_rotulo(COND_NZ, "janela_coluna_atributo");
+    m.rotulo("janela_linha_pronta");
     m.ld_a_mem(VIDEO_LINHA);
     m.inc_r(REG_A);
     m.ld_mem_a(VIDEO_LINHA);

@@ -2,7 +2,7 @@
 //!
 //! Finalidade: verificacao do codigo gerado pelo backend do nes2gbc
 //! (secao 9 do documento de arquitetura). Nao e um emulador de GBC
-//! completo: nao desenha pixels, nao toca som e nao transfere HDMA.
+//! completo: nao desenha pixels nem toca som.
 //! O que ele garante e o que a verificacao opcode a opcode precisa:
 //! todos os opcodes oficiais (incluindo o prefixo CB) com flags e
 //! ciclos exatos, mapa de memoria MBC5/GBC, registradores de IO com o
@@ -13,14 +13,19 @@
 //! Limites documentados:
 //! - Timer (FF05-FF07) e serial (FF01/FF02) sao apenas guardados; nao
 //!   geram interrupcao de timer nem transferencia serial.
-//! - HDMA (FF51-FF55) e guardado sem transferir.
+//! - HDMA (FF51-FF55): modo HBlank transfere 16 bytes por HBlank ao
+//!   longo do tempo; GDMA transfere na hora consumindo ciclos. FF55
+//!   reflete os blocos restantes (0xFF quando inativo).
 //! - STAT: o modo (bits 0-1) e derivado de LY e da posicao na linha de
 //!   forma aproximada (80/172/204 ciclos), sem os atrasos finos de PPU.
 //! - HALT com interrupcao pendente e IME=0 acorda sem reproduzir o
 //!   "HALT bug" (o byte seguinte nao e executado duas vezes).
 //! - STOP sem KEY1 preparado se comporta como HALT.
-//! - RAM externa esta sempre habilitada (sem o registrador de enable
-//!   do MBC5), para a verificacao poder ler/escrever direto.
+//! - VRAM bloqueada no modo 3, OAM nos modos 2/3 e paletas BCPD/OCPD
+//!   no modo 3 (LCD ligada): leitura devolve 0xFF, escrita e ignorada,
+//!   como no hardware. LCD desligada libera tudo.
+//! - RAM externa MBC5 de 32 KiB (4 bancos de 8 KiB via 4000-5FFF), so
+//!   acessivel apos enable 0x0A em 0000-1FFF; sem enable le 0xFF.
 //! - Em velocidade dupla, LY avanca com metade dos ciclos de CPU.
 
 pub const FLAG_Z: u8 = 0x80;
@@ -51,6 +56,11 @@ pub struct Simulador {
     banco_vram: usize,
     ram_externa: Vec<u8>,
     banco_ram_externa: usize,
+    ram_externa_habilitada: bool,
+    hdma_ativo: bool,
+    hdma_origem: u16,
+    hdma_destino: u16,
+    hdma_blocos_restantes: u16,
     wram: [u8; 32768],
     banco_wram: usize,
     oam: [u8; 160],
@@ -122,8 +132,13 @@ impl Simulador {
             banco_rom: 1,
             vram: [[0; 8192]; 2],
             banco_vram: 0,
-            ram_externa: vec![0; 16 * 8192],
+            ram_externa: vec![0; 4 * 8192],
             banco_ram_externa: 0,
+            ram_externa_habilitada: false,
+            hdma_ativo: false,
+            hdma_origem: 0,
+            hdma_destino: 0x8000,
+            hdma_blocos_restantes: 0,
             wram: [0; 32768],
             banco_wram: 1,
             oam: [0; 160],
@@ -169,6 +184,22 @@ impl Simulador {
         self.rom.get(deslocamento).copied().unwrap_or(0xff)
     }
 
+    /// Modo atual da PPU (0=HBlank, 1=VBlank, 2=OAM, 3=desenho).
+    /// LCD desligada conta como modo 0 e libera VRAM/OAM/paletas.
+    fn modo_ppu(&self) -> u8 {
+        if self.lcdc & 0x80 == 0 {
+            0
+        } else if self.ly >= PRIMEIRA_LINHA_VBLANK {
+            1
+        } else if self.ciclos_na_linha < 80 {
+            2
+        } else if self.ciclos_na_linha < 252 {
+            3
+        } else {
+            0
+        }
+    }
+
     pub fn ler(&self, endereco: u16) -> u8 {
         match endereco {
             0x0000..=0x3fff => self.byte_rom(0, endereco),
@@ -176,15 +207,32 @@ impl Simulador {
                 let banco = if self.banco_rom == 0 { 1 } else { self.banco_rom };
                 self.byte_rom(banco as usize, endereco)
             }
-            0x8000..=0x9fff => self.vram[self.banco_vram][(endereco - 0x8000) as usize],
+            0x8000..=0x9fff => {
+                if self.modo_ppu() == 3 {
+                    0xff
+                } else {
+                    self.vram[self.banco_vram][(endereco - 0x8000) as usize]
+                }
+            }
             0xa000..=0xbfff => {
-                self.ram_externa[self.banco_ram_externa * 8192 + (endereco - 0xa000) as usize]
+                if !self.ram_externa_habilitada {
+                    0xff
+                } else {
+                    self.ram_externa
+                        [self.banco_ram_externa * 8192 + (endereco - 0xa000) as usize]
+                }
             }
             0xc000..=0xcfff => self.wram[(endereco - 0xc000) as usize],
             0xd000..=0xdfff => self.wram[self.banco_wram * 4096 + (endereco - 0xd000) as usize],
             // Espelho de C000-DDFF.
             0xe000..=0xfdff => self.ler(endereco - 0x2000),
-            0xfe00..=0xfe9f => self.oam[(endereco - 0xfe00) as usize],
+            0xfe00..=0xfe9f => {
+                if matches!(self.modo_ppu(), 2 | 3) {
+                    0xff
+                } else {
+                    self.oam[(endereco - 0xfe00) as usize]
+                }
+            }
             0xfea0..=0xfeff => 0xff,
             0xff00..=0xff7f => self.ler_io(endereco),
             0xff80..=0xfffe => self.hram[(endereco - 0xff80) as usize],
@@ -194,9 +242,11 @@ impl Simulador {
 
     pub fn escrever(&mut self, endereco: u16, valor: u8) {
         match endereco {
-            // MBC5: registradores de banco. 0000-1FFF seria o enable da
-            // RAM externa, ignorado de proposito (sempre habilitada).
-            0x0000..=0x1fff => {}
+            // MBC5: 0000-1FFF e o enable da RAM externa (0x0A no
+            // nibble baixo liga; qualquer outro valor desliga).
+            0x0000..=0x1fff => {
+                self.ram_externa_habilitada = valor & 0x0f == 0x0a;
+            }
             0x2000..=0x2fff => {
                 self.banco_rom = (self.banco_rom & 0x100) | valor as u16;
             }
@@ -204,22 +254,31 @@ impl Simulador {
                 self.banco_rom = (self.banco_rom & 0x0ff) | ((valor as u16 & 1) << 8);
             }
             0x4000..=0x5fff => {
-                self.banco_ram_externa = (valor & 0x0f) as usize;
+                // RAM de 32 KiB: 4 bancos de 8 KiB.
+                self.banco_ram_externa = (valor & 0x03) as usize;
             }
             0x6000..=0x7fff => {}
             0x8000..=0x9fff => {
-                self.vram[self.banco_vram][(endereco - 0x8000) as usize] = valor;
+                if self.modo_ppu() != 3 {
+                    self.vram[self.banco_vram][(endereco - 0x8000) as usize] = valor;
+                }
             }
             0xa000..=0xbfff => {
-                self.ram_externa[self.banco_ram_externa * 8192 + (endereco - 0xa000) as usize] =
-                    valor;
+                if self.ram_externa_habilitada {
+                    self.ram_externa
+                        [self.banco_ram_externa * 8192 + (endereco - 0xa000) as usize] = valor;
+                }
             }
             0xc000..=0xcfff => self.wram[(endereco - 0xc000) as usize] = valor,
             0xd000..=0xdfff => {
                 self.wram[self.banco_wram * 4096 + (endereco - 0xd000) as usize] = valor;
             }
             0xe000..=0xfdff => self.escrever(endereco - 0x2000, valor),
-            0xfe00..=0xfe9f => self.oam[(endereco - 0xfe00) as usize] = valor,
+            0xfe00..=0xfe9f => {
+                if !matches!(self.modo_ppu(), 2 | 3) {
+                    self.oam[(endereco - 0xfe00) as usize] = valor;
+                }
+            }
             0xfea0..=0xfeff => {}
             0xff00..=0xff7f => self.escrever_io(endereco, valor),
             0xff80..=0xfffe => self.hram[(endereco - 0xff80) as usize] = valor,
@@ -247,17 +306,7 @@ impl Simulador {
             0xff0f => 0xe0 | (self.if_reg & 0x1f),
             0xff40 => self.lcdc,
             0xff41 => {
-                let modo = if self.lcdc & 0x80 == 0 {
-                    0
-                } else if self.ly >= PRIMEIRA_LINHA_VBLANK {
-                    1
-                } else if self.ciclos_na_linha < 80 {
-                    2
-                } else if self.ciclos_na_linha < 252 {
-                    3
-                } else {
-                    0
-                };
+                let modo = self.modo_ppu();
                 let coincidencia = if self.ly == self.lyc { 0x04 } else { 0 };
                 0x80 | self.stat_escrito | coincidencia | modo
             }
@@ -275,9 +324,28 @@ impl Simulador {
             }
             0xff4f => 0xfe | self.banco_vram as u8,
             0xff68 => self.bcps,
-            0xff69 => self.paleta_fundo[(self.bcps & 0x3f) as usize],
+            0xff69 => {
+                if self.modo_ppu() == 3 {
+                    0xff
+                } else {
+                    self.paleta_fundo[(self.bcps & 0x3f) as usize]
+                }
+            }
             0xff6a => self.ocps,
-            0xff6b => self.paleta_objeto[(self.ocps & 0x3f) as usize],
+            0xff6b => {
+                if self.modo_ppu() == 3 {
+                    0xff
+                } else {
+                    self.paleta_objeto[(self.ocps & 0x3f) as usize]
+                }
+            }
+            0xff55 => {
+                if self.hdma_ativo {
+                    ((self.hdma_blocos_restantes - 1) & 0x7f) as u8
+                } else {
+                    0xff
+                }
+            }
             0xff70 => 0xf8 | self.banco_wram as u8,
             _ => self.io[(endereco - 0xff00) as usize],
         }
@@ -316,26 +384,56 @@ impl Simulador {
             }
             0xff4d => self.key1_preparado = valor & 0x01 != 0,
             0xff4f => self.banco_vram = (valor & 0x01) as usize,
+            0xff55 => {
+                if self.hdma_ativo && valor & 0x80 == 0 {
+                    // Escrita com bit7=0 durante HDMA HBlank cancela.
+                    self.hdma_ativo = false;
+                    self.hdma_blocos_restantes = 0;
+                } else {
+                    self.hdma_origem =
+                        ((self.io[0x51] as u16) << 8) | (self.io[0x52] & 0xf0) as u16;
+                    self.hdma_destino = 0x8000
+                        | (((self.io[0x53] & 0x1f) as u16) << 8)
+                        | (self.io[0x54] & 0xf0) as u16;
+                    self.hdma_blocos_restantes = (valor & 0x7f) as u16 + 1;
+                    if valor & 0x80 != 0 {
+                        // Modo HBlank: um bloco de 16 bytes por HBlank,
+                        // transferido em avancar_tempo.
+                        self.hdma_ativo = true;
+                    } else {
+                        // GDMA: transfere tudo na hora, mas a CPU fica
+                        // parada: 8 ciclos por bloco.
+                        let blocos = self.hdma_blocos_restantes;
+                        for _ in 0..blocos {
+                            self.transferir_bloco_hdma();
+                        }
+                        self.avancar_tempo(blocos as u32 * 8);
+                    }
+                }
+            }
             0xff68 => self.bcps = valor,
             0xff69 => {
-                self.paleta_fundo[(self.bcps & 0x3f) as usize] = valor;
-                if self.bcps & 0x80 != 0 {
-                    self.bcps = 0x80 | ((self.bcps.wrapping_add(1)) & 0x3f);
+                if self.modo_ppu() != 3 {
+                    self.paleta_fundo[(self.bcps & 0x3f) as usize] = valor;
+                    if self.bcps & 0x80 != 0 {
+                        self.bcps = 0x80 | ((self.bcps.wrapping_add(1)) & 0x3f);
+                    }
                 }
             }
             0xff6a => self.ocps = valor,
             0xff6b => {
-                self.paleta_objeto[(self.ocps & 0x3f) as usize] = valor;
-                if self.ocps & 0x80 != 0 {
-                    self.ocps = 0x80 | ((self.ocps.wrapping_add(1)) & 0x3f);
+                if self.modo_ppu() != 3 {
+                    self.paleta_objeto[(self.ocps & 0x3f) as usize] = valor;
+                    if self.ocps & 0x80 != 0 {
+                        self.ocps = 0x80 | ((self.ocps.wrapping_add(1)) & 0x3f);
+                    }
                 }
             }
             0xff70 => {
                 let banco = (valor & 0x07) as usize;
                 self.banco_wram = if banco == 0 { 1 } else { banco };
             }
-            // Inclui serial, timer, audio, SCY/SCX, BGP/OBP, WY/WX e
-            // HDMA (FF51-FF55): guardados sem efeito colateral.
+            // Inclui serial, timer, audio, SCY/SCX, BGP/OBP e WY/WX.
             _ => self.io[(endereco - 0xff00) as usize] = valor,
         }
     }
@@ -348,6 +446,23 @@ impl Simulador {
 
     fn interrupcao_pendente(&self) -> u8 {
         self.ie & self.if_reg & 0x1f
+    }
+
+    /// Transfere um bloco de 16 bytes do HDMA para a VRAM (banco atual).
+    fn transferir_bloco_hdma(&mut self) {
+        for i in 0..16u16 {
+            let byte = self.ler(self.hdma_origem.wrapping_add(i));
+            let alvo = self.hdma_destino.wrapping_add(i);
+            if (0x8000..0xa000).contains(&alvo) {
+                self.vram[self.banco_vram][(alvo - 0x8000) as usize] = byte;
+            }
+        }
+        self.hdma_origem = self.hdma_origem.wrapping_add(16);
+        self.hdma_destino = 0x8000 | (self.hdma_destino.wrapping_add(16) & 0x1fff);
+        self.hdma_blocos_restantes = self.hdma_blocos_restantes.saturating_sub(1);
+        if self.hdma_blocos_restantes == 0 {
+            self.hdma_ativo = false;
+        }
     }
 
     fn avancar_tempo(&mut self, ciclos: u32) {
@@ -364,14 +479,34 @@ impl Simulador {
         } else {
             ciclos
         };
-        self.ciclos_na_linha += ciclos_ppu;
-        while self.ciclos_na_linha >= CICLOS_POR_LINHA {
-            self.ciclos_na_linha -= CICLOS_POR_LINHA;
-            self.ly = (self.ly + 1) % LINHAS_POR_QUADRO;
-            if self.ly == PRIMEIRA_LINHA_VBLANK {
-                self.if_reg |= 0x01;
+        // Avanca por trechos ate as fronteiras de modo (80/252/456)
+        // para o HDMA HBlank disparar ao entrar no modo 0.
+        let mut restante = ciclos_ppu;
+        while restante > 0 {
+            let fronteira = if self.ciclos_na_linha < 80 {
+                80
+            } else if self.ciclos_na_linha < 252 {
+                252
+            } else {
+                CICLOS_POR_LINHA
+            };
+            let trecho = restante.min(fronteira - self.ciclos_na_linha);
+            self.ciclos_na_linha += trecho;
+            restante -= trecho;
+            if self.ciclos_na_linha == 252
+                && self.ly < PRIMEIRA_LINHA_VBLANK
+                && self.hdma_ativo
+            {
+                self.transferir_bloco_hdma();
             }
-            self.verificar_coincidencia_lyc();
+            if self.ciclos_na_linha >= CICLOS_POR_LINHA {
+                self.ciclos_na_linha -= CICLOS_POR_LINHA;
+                self.ly = (self.ly + 1) % LINHAS_POR_QUADRO;
+                if self.ly == PRIMEIRA_LINHA_VBLANK {
+                    self.if_reg |= 0x01;
+                }
+                self.verificar_coincidencia_lyc();
+            }
         }
     }
 
@@ -1299,6 +1434,7 @@ mod testes {
         // Espelho E000-FDFF de C000-DDFF e RAM externa com banco.
         sim.escrever(0xc123, 0x5a);
         assert_eq!(sim.ler(0xe123), 0x5a);
+        sim.escrever(0x0000, 0x0a); // enable da RAM externa
         sim.escrever(0x4000, 0x01);
         sim.escrever(0xa000, 0x66);
         sim.escrever(0x4000, 0x00);
@@ -1406,5 +1542,140 @@ mod testes {
         sim.escrever(0xff0f, 0x01);
         sim.executar_passos(1).unwrap();
         assert_eq!(sim.a, 0x42);
+    }
+
+    #[test]
+    fn vram_e_paletas_bloqueadas_no_modo_3() {
+        let mut sim = simulador_com(&[0x00]);
+        // LY=0, ciclos 0: modo 2, VRAM acessivel.
+        sim.escrever(0x8000, 0x42);
+        sim.escrever(0xff68, 0x80);
+        sim.escrever(0xff69, 0x1f);
+        // Entra no modo 3 (80..252 ciclos da linha).
+        sim.avancar_tempo(100);
+        assert_eq!(sim.ler(0xff41) & 0x03, 3);
+        assert_eq!(sim.ler(0x8000), 0xff);
+        sim.escrever(0x8000, 0x99); // ignorada
+        sim.escrever(0xff68, 0x00);
+        assert_eq!(sim.ler(0xff69), 0xff);
+        sim.escrever(0xff69, 0x77); // ignorada, sem auto-incremento
+        // VBlank libera: valores originais intactos.
+        sim.avancar_tempo(144 * 456);
+        assert_eq!(sim.ler(0x8000), 0x42);
+        sim.escrever(0xff68, 0x00);
+        assert_eq!(sim.ler(0xff69), 0x1f);
+        // LCD desligada libera mesmo no inicio da linha.
+        sim.escrever(0xff40, 0x00);
+        sim.escrever(0x8000, 0x55);
+        assert_eq!(sim.ler(0x8000), 0x55);
+    }
+
+    #[test]
+    fn oam_bloqueada_nos_modos_2_e_3() {
+        let mut sim = simulador_com(&[0x00]);
+        // Modo 2 logo no inicio: escrita ignorada, leitura 0xFF.
+        assert_eq!(sim.ler(0xff41) & 0x03, 2);
+        sim.escrever(0xfe00, 0x42);
+        assert_eq!(sim.ler(0xfe00), 0xff);
+        // HBlank (modo 0) libera.
+        sim.avancar_tempo(300);
+        assert_eq!(sim.ler(0xff41) & 0x03, 0);
+        sim.escrever(0xfe00, 0x42);
+        assert_eq!(sim.ler(0xfe00), 0x42);
+        // Modo 3 da linha seguinte bloqueia de novo.
+        sim.avancar_tempo(456 - 300 + 100);
+        assert_eq!(sim.ler(0xff41) & 0x03, 3);
+        assert_eq!(sim.ler(0xfe00), 0xff);
+        sim.escrever(0xfe00, 0x99);
+        sim.avancar_tempo(144 * 456);
+        assert_eq!(sim.ler(0xfe00), 0x42);
+    }
+
+    #[test]
+    fn hdma_hblank_transfere_um_bloco_por_hblank() {
+        let mut sim = simulador_com(&[0x00]);
+        for i in 0..32u16 {
+            sim.escrever(0xc000 + i, i as u8);
+        }
+        sim.escrever(0xff51, 0xc0);
+        sim.escrever(0xff52, 0x00);
+        sim.escrever(0xff53, 0x18); // destino 0x9800
+        sim.escrever(0xff54, 0x00);
+        sim.escrever(0xff55, 0x81); // HBlank, 2 blocos
+        assert_eq!(sim.ler(0xff55), 1); // 2-1 blocos restantes
+        // Nada transferido ainda.
+        sim.escrever(0xff40, 0x00);
+        assert_eq!(sim.ler(0x9800), 0x00);
+        sim.escrever(0xff40, 0x91);
+        // Um HBlank: primeiro bloco chega, segundo nao.
+        sim.avancar_tempo(456);
+        assert_eq!(sim.ler(0xff55), 0);
+        sim.avancar_tempo(456);
+        assert_eq!(sim.ler(0xff55), 0xff); // terminou
+        sim.avancar_tempo(144 * 456);
+        for i in 0..32u16 {
+            assert_eq!(sim.ler(0x9800 + i), i as u8);
+        }
+    }
+
+    #[test]
+    fn hdma_hblank_pode_ser_cancelado() {
+        let mut sim = simulador_com(&[0x00]);
+        sim.escrever(0xff51, 0xc0);
+        sim.escrever(0xff52, 0x00);
+        sim.escrever(0xff53, 0x18);
+        sim.escrever(0xff54, 0x00);
+        sim.escrever(0xff55, 0x87); // HBlank, 8 blocos
+        assert_eq!(sim.ler(0xff55), 7);
+        sim.escrever(0xff55, 0x00); // bit7=0 cancela
+        assert_eq!(sim.ler(0xff55), 0xff);
+        sim.avancar_tempo(10 * 456);
+        assert_eq!(sim.ler(0xff55), 0xff);
+    }
+
+    #[test]
+    fn gdma_transfere_na_hora_consumindo_ciclos() {
+        let mut sim = simulador_com(&[0x00]);
+        for i in 0..48u16 {
+            sim.escrever(0xc000 + i, 0xa0 + i as u8);
+        }
+        sim.escrever(0xff51, 0xc0);
+        sim.escrever(0xff52, 0x00);
+        sim.escrever(0xff53, 0x18);
+        sim.escrever(0xff54, 0x00);
+        let antes = sim.ciclos;
+        sim.escrever(0xff55, 0x02); // GDMA, 3 blocos
+        assert_eq!(sim.ciclos - antes, 24); // 8 ciclos por bloco
+        assert_eq!(sim.ler(0xff55), 0xff);
+        sim.avancar_tempo(144 * 456);
+        for i in 0..48u16 {
+            assert_eq!(sim.ler(0x9800 + i), 0xa0 + i as u8);
+        }
+    }
+
+    #[test]
+    fn ram_externa_so_com_enable_e_bancos() {
+        let mut sim = simulador_com(&[0x00]);
+        // Sem enable: leitura 0xFF, escrita ignorada.
+        assert_eq!(sim.ler(0xa000), 0xff);
+        sim.escrever(0xa000, 0x42);
+        sim.escrever(0x0000, 0x0a);
+        assert_eq!(sim.ler(0xa000), 0x00);
+        sim.escrever(0xa000, 0x42);
+        assert_eq!(sim.ler(0xa000), 0x42);
+        // Bancos 0..3 distintos; valor maior gira nos 2 bits baixos.
+        sim.escrever(0x4000, 0x03);
+        assert_eq!(sim.ler(0xa000), 0x00);
+        sim.escrever(0xa000, 0x33);
+        sim.escrever(0x4000, 0x04); // vira banco 0
+        assert_eq!(sim.ler(0xa000), 0x42);
+        sim.escrever(0x4000, 0xff); // vira banco 3
+        assert_eq!(sim.ler(0xa000), 0x33);
+        // Desligar o enable esconde a RAM de novo.
+        sim.escrever(0x0000, 0x00);
+        assert_eq!(sim.ler(0xa000), 0xff);
+        sim.escrever(0xa000, 0x99);
+        sim.escrever(0x1fff, 0x1a); // nibble baixo 0x0A tambem liga
+        assert_eq!(sim.ler(0xa000), 0x33);
     }
 }

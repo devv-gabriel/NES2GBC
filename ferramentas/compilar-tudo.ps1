@@ -1,18 +1,24 @@
 # Compila o nucleo Rust e a GUI Qt 6 no Windows, deixando os dois juntos
-# em dist\. Qualquer falha para o script na hora (nada de publicar
-# executavel velho achando que deu certo).
+# em dist\. Qualquer falha para o script na hora: nada de publicar
+# executavel velho ou misturado achando que deu certo.
 #
 # Uso, na pasta do projeto:
-#   powershell -ExecutionPolicy Bypass -File .\ferramentas\compilar-tudo.ps1 -QtPrefixo C:\Qt\6.8.0\msvc2022_64
+#   powershell -ExecutionPolicy Bypass -File .\ferramentas\compilar-tudo.ps1
+#   powershell -ExecutionPolicy Bypass -File .\ferramentas\compilar-tudo.ps1 -QtPrefixo C:\Qt\6.12.1\mingw_64
 #
-# Requisitos: Rust (rustup, toolchain MSVC), CMake, Visual Studio com
-# ferramentas C++ e Qt 6 para MSVC (o caminho vai em -QtPrefixo).
+# -QtPrefixo e opcional: sem ele, o script procura o Qt mais novo em
+# C:\Qt, D:\Qt e %USERPROFILE%\Qt, preferindo msvc2022_64 exato e
+# aceitando mingw_64 (a GUI e so a casca; o nucleo Rust continua MSVC).
+# Requisitos: Rust com host MSVC (rustup), Qt 6 (MSVC ou MinGW) e, para
+# a variante MSVC, Visual Studio com ferramentas C++. CMake e Ninja sao
+# procurados no Qt (Tools) e no Visual Studio antes do PATH.
 param(
     [string]$QtPrefixo = ""
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
+$raizProjeto = (Get-Location).Path
 
 function Executar {
     param([string]$Descricao, [scriptblock]$Comando)
@@ -23,6 +29,7 @@ function Executar {
     }
 }
 
+# --- Rust: precisa ser host MSVC, nao GNU/MinGW ---
 $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
 if (-not (Test-Path $cargo)) {
     $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
@@ -30,22 +37,42 @@ if (-not (Test-Path $cargo)) {
 if (-not $cargo) {
     throw "cargo nao encontrado. Instale o Rust pelo rustup (toolchain MSVC) e reabra o PowerShell."
 }
-# Qt: se -QtPrefixo nao foi dado ou nao confere, procura a instalacao
-# mais nova em C:\Qt\<versao>\msvc*_64.
+$rustc = Join-Path (Split-Path $cargo) "rustc.exe"
+if (-not (Test-Path $rustc)) {
+    $rustc = (Get-Command rustc -ErrorAction SilentlyContinue).Source
+}
+if (-not $rustc) {
+    throw "rustc nao encontrado ao lado do cargo. Reinstale o Rust pelo rustup."
+}
+$infoRustc = & $rustc -vV
+$linhaHost = $infoRustc | Where-Object { $_ -like "host:*" } | Select-Object -First 1
+if (-not $linhaHost -or $linhaHost -notmatch "msvc") {
+    throw "rustc com host nao-MSVC ($linhaHost). O nucleo precisa do host MSVC: rustup default stable-x86_64-pc-windows-msvc"
+}
+Write-Host "rustc: $linhaHost"
+
+# --- Qt: deteccao por versao numerica, msvc2022_64 exato primeiro ---
 function QtValido([string]$Prefixo) {
     return $Prefixo -and (Test-Path (Join-Path $Prefixo "lib\cmake\Qt6\Qt6Config.cmake"))
 }
+function VersaoDoQt([string]$Caminho) {
+    $parte = Split-Path (Split-Path $Caminho -Parent) -Leaf
+    $versao = $null
+    if ([version]::TryParse($parte, [ref]$versao)) { return $versao }
+    return [version]"0.0"
+}
 if (-not (QtValido $QtPrefixo)) {
-    # Prefere MSVC; aceita MinGW (a GUI e so a casca, o nucleo Rust
-    # continua compilado com MSVC e os dois so conversam por processo).
-    $encontrados = @(Get-ChildItem "C:\Qt\*\msvc*_64" -Directory -ErrorAction SilentlyContinue |
-        Where-Object { QtValido $_.FullName } |
-        Sort-Object FullName -Descending)
-    if (-not $encontrados) {
-        $encontrados = @(Get-ChildItem "C:\Qt\*\mingw_64" -Directory -ErrorAction SilentlyContinue |
-            Where-Object { QtValido $_.FullName } |
-            Sort-Object FullName -Descending)
+    $raizesQt = @("C:\Qt", "D:\Qt", (Join-Path $env:USERPROFILE "Qt"))
+    $padroes = @("msvc2022_64", "mingw_64")
+    $encontrados = @()
+    foreach ($padrao in $padroes) {
+        foreach ($raiz in $raizesQt) {
+            $encontrados += @(Get-ChildItem (Join-Path $raiz "*\$padrao") -Directory -ErrorAction SilentlyContinue |
+                Where-Object { QtValido $_.FullName })
+        }
+        if ($encontrados) { break }
     }
+    $encontrados = @($encontrados | Sort-Object { VersaoDoQt $_.FullName } -Descending)
     if ($encontrados) {
         if ($QtPrefixo) {
             Write-Warning "Qt 6 nao encontrado em $QtPrefixo; usando $($encontrados[0].FullName)"
@@ -54,86 +81,139 @@ if (-not (QtValido $QtPrefixo)) {
     }
 }
 if (-not (QtValido $QtPrefixo)) {
-    throw "Qt 6 nao encontrado (procurei em C:\Qt\*\msvc*_64 e C:\Qt\*\mingw_64). Instale pelo instalador do Qt, ou passe -QtPrefixo com o caminho certo."
+    throw "Qt 6 nao encontrado (procurei msvc2022_64 e mingw_64 em C:\Qt, D:\Qt e %USERPROFILE%\Qt). Instale pelo instalador do Qt ou passe -QtPrefixo com o caminho certo."
 }
-Write-Host "Qt: $QtPrefixo"
+$ehMingw = (Split-Path $QtPrefixo -Leaf) -like "mingw*"
+$variante = if ($ehMingw) { "mingw" } else { "msvc" }
+Write-Host "Qt: $QtPrefixo (variante $variante)"
 
-# O cmake nem sempre esta no PATH: o instalador do Qt traz um em
-# C:\Qt\Tools\CMake_64 e o Visual Studio traz outro dentro da instalacao.
-# Procuramos nos lugares conhecidos antes de desistir.
-$cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
-if (-not $cmake) {
-    $candidatos = @(
-        (Join-Path $QtPrefixo "..\..\Tools\CMake_64\bin\cmake.exe"),
-        "C:\Program Files\CMake\bin\cmake.exe"
-    )
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) {
-        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
-        if ($vs) {
-            $candidatos += Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-        }
-    }
-    foreach ($candidato in $candidatos) {
-        if (Test-Path $candidato) {
-            $cmake = (Resolve-Path $candidato).Path
-            break
-        }
+# --- CMake: Qt/Visual Studio antes de um cmake velho do PATH ---
+$candidatosCmake = @(
+    (Join-Path $QtPrefixo "..\..\Tools\CMake_64\bin\cmake.exe"),
+    "C:\Program Files\CMake\bin\cmake.exe"
+)
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $vswhere) {
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
+    if ($vs) {
+        $candidatosCmake += Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
     }
 }
+$cmake = $null
+foreach ($candidato in $candidatosCmake) {
+    if (Test-Path $candidato) { $cmake = (Resolve-Path $candidato).Path; break }
+}
 if (-not $cmake) {
-    throw "cmake nao encontrado no PATH, no Qt (Tools\CMake_64) nem no Visual Studio. Instale o CMake (cmake.org) ou, no instalador do Qt, marque Qt > Tools > CMake; depois rode de novo."
+    $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
+}
+if (-not $cmake) {
+    throw "cmake nao encontrado no Qt (Tools\CMake_64), no Visual Studio nem no PATH. Instale o CMake ou, no instalador do Qt, marque Qt > Tools > CMake."
 }
 Write-Host "cmake: $cmake"
-# O Ninja do Qt, se existir, ajuda o cmake a achar um gerador.
+& $cmake --version | Select-Object -First 1 | Write-Host
+
+# Ninja do Qt no PATH (obrigatorio na variante MinGW).
 $ninjaDir = Join-Path $QtPrefixo "..\..\Tools\Ninja"
-if (Test-Path (Join-Path $ninjaDir "ninja.exe")) {
+$ninjaExe = Join-Path $ninjaDir "ninja.exe"
+if (Test-Path $ninjaExe) {
     $env:PATH = "$((Resolve-Path $ninjaDir).Path);$env:PATH"
 }
-
+if ($ehMingw -and -not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+    throw "ninja nao encontrado (esperado em C:\Qt\Tools\Ninja ou no PATH). No instalador do Qt, marque Tools > Ninja."
+}
 
 Executar "Testando o nucleo Rust" { & $cargo test --offline }
 Executar "Compilando o nucleo Rust" { & $cargo build --release --offline }
-$ehMingw = (Split-Path $QtPrefixo -Leaf) -like "mingw*"
+
+# Build da GUI separado por variante: cache de MinGW nunca mistura com
+# MSVC, nem Qt velho com Qt novo.
+$buildGui = "build-gui-$variante"
+$cacheCmake = Join-Path $buildGui "CMakeCache.txt"
+if (Test-Path $cacheCmake) {
+    $cache = Get-Content $cacheCmake -Raw
+    $qtNoCache = [regex]::Escape(($QtPrefixo -replace "\\", "/"))
+    if ($cache -notmatch $qtNoCache) {
+        Write-Warning "Cache de $buildGui era de outro Qt; apagando para reconfigurar limpo."
+        Remove-Item -Recurse -Force $buildGui
+    }
+}
+
+$mingwBin = $null
 if ($ehMingw) {
-    # Compilador MinGW que vem com o Qt, em Tools\mingw*_64\bin.
     $mingwBin = Get-ChildItem (Join-Path $QtPrefixo "..\..\Tools\mingw*_64\bin") -Directory -ErrorAction SilentlyContinue |
         Sort-Object FullName -Descending | Select-Object -First 1
     if (-not $mingwBin) {
-        throw "Qt MinGW encontrado, mas o compilador em C:\Qt\Tools\mingw*_64 nao. No instalador do Qt, marque Tools > MinGW."
+        throw "Qt MinGW encontrado, mas o compilador em Tools\mingw*_64 nao. No instalador do Qt, marque Tools > MinGW."
     }
     $env:PATH = "$($mingwBin.FullName);$env:PATH"
     Write-Host "MinGW: $($mingwBin.FullName)"
+    & (Join-Path $mingwBin.FullName "g++.exe") --version | Select-Object -First 1 | Write-Host
     Executar "Configurando a GUI Qt 6 (MinGW + Ninja)" {
-        & $cmake -S interface-qt -B build-gui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QtPrefixo"
+        & $cmake -S interface-qt -B $buildGui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QtPrefixo"
     }
-    Executar "Compilando a GUI Qt 6" {
-        & $cmake --build build-gui
-    }
-    $guiGerada = "build-gui\nes2gbc-gui.exe"
+    Executar "Compilando a GUI Qt 6" { & $cmake --build $buildGui }
+    $guiGerada = "$buildGui\nes2gbc-gui.exe"
 } else {
-    Executar "Configurando a GUI Qt 6" {
-        & $cmake -S interface-qt -B build-gui -DCMAKE_PREFIX_PATH="$QtPrefixo"
+    Executar "Configurando a GUI Qt 6 (MSVC)" {
+        & $cmake -S interface-qt -B $buildGui -DCMAKE_PREFIX_PATH="$QtPrefixo"
     }
-    Executar "Compilando a GUI Qt 6" {
-        & $cmake --build build-gui --config Release
-    }
-    $guiGerada = "build-gui\Release\nes2gbc-gui.exe"
+    Executar "Compilando a GUI Qt 6" { & $cmake --build $buildGui --config Release }
+    $guiGerada = "$buildGui\Release\nes2gbc-gui.exe"
+}
+if (-not (Test-Path $guiGerada)) {
+    throw "GUI nao foi gerada em $guiGerada"
+}
+if (-not (Test-Path "target\release\nes2gbc.exe")) {
+    throw "nucleo nao foi gerado em target\release\nes2gbc.exe"
 }
 
+# dist limpa: DLL de Qt velho misturada com GUI nova e tela estranha.
+$dist = Join-Path $raizProjeto "dist"
+if (Test-Path $dist) {
+    $distResolvida = (Resolve-Path $dist).Path
+    if ($distResolvida -ne $dist -or $distResolvida -eq $raizProjeto) {
+        throw "caminho de dist inesperado ($distResolvida); nao apago por seguranca."
+    }
+    Remove-Item -Recurse -Force $dist
+}
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item -Force $guiGerada "dist\"
 Copy-Item -Force "target\release\nes2gbc.exe" "dist\"
 
-# windeployqt copia as DLLs do Qt para junto da GUI, para ela abrir sem
-# depender do Qt instalado.
 $windeployqt = Join-Path $QtPrefixo "bin\windeployqt.exe"
-if (Test-Path $windeployqt) {
-    Executar "Copiando DLLs do Qt (windeployqt)" {
-        & $windeployqt --release --no-translations "dist\nes2gbc-gui.exe"
-    }
-} else {
-    Write-Warning "windeployqt nao encontrado; a GUI vai precisar das DLLs do Qt no PATH."
+if (-not (Test-Path $windeployqt)) {
+    throw "windeployqt nao encontrado em $windeployqt; sem ele a GUI nao abre fora desta maquina."
+}
+Executar "Copiando DLLs do Qt (windeployqt)" {
+    & $windeployqt --release --no-translations "dist\nes2gbc-gui.exe"
 }
 
-Write-Host "Pronto: dist\nes2gbc-gui.exe (com o nucleo dist\nes2gbc.exe ao lado)"
+# Runtime MinGW: windeployqt nem sempre copia; copiamos e exigimos.
+if ($ehMingw) {
+    foreach ($dll in @("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll")) {
+        $origem = Join-Path $mingwBin.FullName $dll
+        if (-not (Test-Path $origem)) {
+            throw "DLL do runtime MinGW nao encontrada: $origem"
+        }
+        Copy-Item -Force $origem "dist\"
+    }
+}
+
+# Verificacao final: faltou DLL, o script falha aqui, nao na mao do usuario.
+$obrigatorios = @(
+    "dist\nes2gbc-gui.exe",
+    "dist\nes2gbc.exe",
+    "dist\platforms\qwindows.dll",
+    "dist\Qt6Core.dll",
+    "dist\Qt6Gui.dll",
+    "dist\Qt6Widgets.dll"
+)
+if ($ehMingw) {
+    $obrigatorios += @("dist\libgcc_s_seh-1.dll", "dist\libstdc++-6.dll", "dist\libwinpthread-1.dll")
+}
+$faltando = @($obrigatorios | Where-Object { -not (Test-Path $_) })
+if ($faltando) {
+    throw "deploy incompleto, faltando: $($faltando -join ', ')"
+}
+
+Write-Host "Pronto: dist\nes2gbc-gui.exe (com o nucleo dist\nes2gbc.exe ao lado, deploy verificado)"

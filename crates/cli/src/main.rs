@@ -9,14 +9,17 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+const VERSAO: &str = "0.4.0";
+
 fn uso() -> &'static str {
-    "nes2gbc 0.3.1 - recompilador estatico NES -> Game Boy Color\n\
+    "nes2gbc 0.4.0 - recompilador estatico NES -> Game Boy Color\n\
      \n\
      USO:\n\
      \x20 nes2gbc analisar <rom.nes> [--detalhes]\n\
      \x20 nes2gbc explicar <rom.nes> <endereco>   (ex.: $C000 ou 0xC000)\n\
      \x20 nes2gbc construir <rom.nes> <saida.gbc> [--sobrescrever]\n\
      \x20 nes2gbc gerar-rom-teste <saida.nes>\n\
+     \x20 nes2gbc versao\n\
      \x20 nes2gbc ajuda\n\
      \n\
      ESTADO: parser iNES/NES 2.0, decodificador 6502, descoberta de codigo\n\
@@ -80,7 +83,21 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
         println!("aviso: {} byte(s) extras apos PRG+CHR", cabecalho.bytes_extras);
     }
 
-    let descoberta = descobrir::descobrir(&rom).map_err(|erro| erro.to_string())?;
+    if cabecalho.mapper != 0 {
+        println!(
+            "RESULTADO: nao suportado - mapper {} ({}); esta versao so converte mapper 0 (NROM)",
+            cabecalho.mapper,
+            ines::nome_mapper(cabecalho.mapper)
+        );
+        return Ok(());
+    }
+    let descoberta = match descobrir::descobrir(&rom) {
+        Ok(descoberta) => descoberta,
+        Err(erro) => {
+            println!("RESULTADO: nao suportado - {erro}");
+            return Ok(());
+        }
+    };
 
     print!("entradas:");
     for (nome, local) in &descoberta.entradas {
@@ -134,6 +151,42 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
         for aviso in &descoberta.avisos {
             println!("  {aviso}");
         }
+    }
+
+    // Veredito explicito, antes dos detalhes: convertivel nao e promessa
+    // de jogo perfeito, e risco nao e sucesso silencioso.
+    let mut motivos: Vec<String> = Vec::new();
+    if !descoberta.saltos_indiretos_nao_resolvidos.is_empty() {
+        motivos.push(format!(
+            "{} salto(s) indireto(s) nao resolvido(s)",
+            descoberta.saltos_indiretos_nao_resolvidos.len()
+        ));
+    }
+    if !descoberta.alvos_fora_da_rom.is_empty() {
+        motivos.push(format!(
+            "{} alvo(s) fora da ROM",
+            descoberta.alvos_fora_da_rom.len()
+        ));
+    }
+    if !descoberta.conflitos_sobreposicao.is_empty() {
+        motivos.push(format!(
+            "{} conflito(s) de sobreposicao",
+            descoberta.conflitos_sobreposicao.len()
+        ));
+    }
+    if !descoberta.candidatos_tabela_salto.is_empty() {
+        motivos.push(format!(
+            "{} candidato(s) a tabela de salto nao seguidos",
+            descoberta.candidatos_tabela_salto.len()
+        ));
+    }
+    if motivos.is_empty() {
+        println!("RESULTADO: convertivel sem risco conhecido (mapper 0/NROM)");
+    } else {
+        println!(
+            "RESULTADO: convertivel COM RISCO - {}. Gerar o .gbc nao garante que o jogo rode.",
+            motivos.join("; ")
+        );
     }
 
     if detalhes {
@@ -214,7 +267,7 @@ fn explicar(caminho: &str, endereco_texto: &str) -> Result<(), String> {
             ""
         }
     );
-    println!("IR e codigo SM83 deste endereco: marco M2/M3, ainda nao implementados.");
+    println!("Este endereco entra na traducao opcode a opcode se for alcancado pela descoberta; confira o veredito do comando analisar.");
     Ok(())
 }
 
@@ -295,7 +348,15 @@ fn construir(entrada: &str, saida: &str, sobrescrever: bool) -> Result<(), Strin
         ));
     }
     let rom = ler_rom(entrada)?;
-    let descoberta = descobrir::descobrir(&rom).map_err(|erro| erro.to_string())?;
+    if rom.cabecalho.mapper != 0 {
+        return Err(format!(
+            "RESULTADO: nao suportado - mapper {} ({}); esta versao so converte mapper 0 (NROM). Nenhum arquivo foi gerado.",
+            rom.cabecalho.mapper,
+            ines::nome_mapper(rom.cabecalho.mapper)
+        ));
+    }
+    let descoberta = descobrir::descobrir(&rom)
+        .map_err(|erro| format!("RESULTADO: nao suportado - {erro}. Nenhum arquivo foi gerado."))?;
     let resultado = gerar::gerar(&rom, &descoberta).map_err(|erro| erro.to_string())?;
     let temporario = format!("{saida}.tmp-nes2gbc");
     fs::write(&temporario, &resultado.rom_gbc)
@@ -327,6 +388,10 @@ fn executar(argumentos: &[String]) -> Result<(), String> {
     match argumentos {
         [] => {
             println!("{}", uso());
+            Ok(())
+        }
+        [comando] if comando == "versao" || comando == "--versao" || comando == "-V" => {
+            println!("nes2gbc {VERSAO}");
             Ok(())
         }
         [comando] if comando == "ajuda" || comando == "--help" || comando == "-h" => {

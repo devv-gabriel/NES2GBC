@@ -338,6 +338,54 @@ pub fn gerar(rom: &Rom, descoberta: &Descoberta) -> Result<ResultadoGeracao, Err
             descoberta.alvos_fora_da_rom.len()
         ));
     }
+    relatorio.push_str(&format!(
+        "\ncobertura: {} de {} bytes da PRG classificados como codigo ({:.2}%); \
+         blocos: {}; funcoes: {}; conflitos de sobreposicao: {}; \
+         candidatos a tabela de salto: {}; avisos da descoberta: {}",
+        descoberta.bytes_codigo.len(),
+        descoberta.total_prg,
+        descoberta.cobertura_percentual(),
+        descoberta.blocos.len(),
+        descoberta.funcoes.len(),
+        descoberta.conflitos_sobreposicao.len(),
+        descoberta.candidatos_tabela_salto.len(),
+        descoberta.avisos.len()
+    ));
+    // Veredito explicito: gerar arquivo nao e o mesmo que converter bem.
+    let mut motivos: Vec<String> = Vec::new();
+    if !descoberta.saltos_indiretos_nao_resolvidos.is_empty() {
+        motivos.push(format!(
+            "{} salto(s) indireto(s) nao resolvido(s)",
+            descoberta.saltos_indiretos_nao_resolvidos.len()
+        ));
+    }
+    if !descoberta.alvos_fora_da_rom.is_empty() {
+        motivos.push(format!(
+            "{} alvo(s) fora da ROM",
+            descoberta.alvos_fora_da_rom.len()
+        ));
+    }
+    if !descoberta.conflitos_sobreposicao.is_empty() {
+        motivos.push(format!(
+            "{} conflito(s) de sobreposicao",
+            descoberta.conflitos_sobreposicao.len()
+        ));
+    }
+    if !descoberta.candidatos_tabela_salto.is_empty() {
+        motivos.push(format!(
+            "{} candidato(s) a tabela de salto nao seguidos",
+            descoberta.candidatos_tabela_salto.len()
+        ));
+    }
+    if motivos.is_empty() {
+        relatorio.push_str("\nRESULTADO: gerado sem risco conhecido");
+    } else {
+        relatorio.push_str(&format!(
+            "\nRESULTADO: gerado COM RISCO - {}. O arquivo existe, mas pode travar, \
+             ficar em tela preta/branca ou perder trechos do jogo.",
+            motivos.join("; ")
+        ));
+    }
 
     Ok(ResultadoGeracao {
         rom_gbc,

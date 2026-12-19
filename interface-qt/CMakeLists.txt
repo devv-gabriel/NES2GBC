@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(nes2gbc-gui VERSION 0.1.0 LANGUAGES CXX)
+project(nes2gbc-gui VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,8 +23,9 @@ set_target_properties(nes2gbc-gui PROPERTIES
     OUTPUT_NAME "nes2gbc-gui")
 
 # O nucleo Rust (CLI nes2gbc) fica ao lado da GUI: e ele que a interface
-# chama para analisar e, nos marcos M2-M4, para gerar o .gbc. Os scripts
-# em ferramentas/ compilam o nucleo antes; aqui so copiamos se ele existir.
+# chama para analisar e gerar o .gbc. Os scripts em ferramentas/
+# compilam o nucleo antes e montam a dist limpa; aqui so copiamos se ele
+# existir. A GUI confere a versao do nucleo ao abrir.
 if(WIN32)
     set(NUCLEO_PADRAO "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/nes2gbc.exe")
 else()

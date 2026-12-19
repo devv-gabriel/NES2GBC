@@ -186,13 +186,30 @@ struct Sucessor {
     alvo_cpu: Option<u16>,
 }
 
-fn sucessores(local: Local, instrucao: &Instrucao) -> Vec<Sucessor> {
+/// Resolve `JMP (ponteiro)` quando o ponteiro e constante na PRG: o alvo
+/// esta escrito no ROM e pode ser seguido estaticamente, com o bug de
+/// pagina do 6502 original (o byte alto vem do inicio da mesma pagina).
+/// Ponteiro fora da PRG (RAM/pagina zero) e dinamico: devolve `None`.
+fn alvo_indireto_constante(rom: &Rom, ponteiro: u16) -> Option<u16> {
+    if ponteiro < 0x8000 {
+        return None;
+    }
+    let baixo = byte_em(rom, local_de_endereco(rom, ponteiro)?);
+    let endereco_alto = (ponteiro & 0xff00) | (ponteiro.wrapping_add(1) & 0x00ff);
+    let alto = byte_em(rom, local_de_endereco(rom, endereco_alto)?);
+    Some(u16::from_le_bytes([baixo, alto]))
+}
+
+fn sucessores(rom: &Rom, local: Local, instrucao: &Instrucao) -> Vec<Sucessor> {
     let seguinte = local.endereco.wrapping_add(instrucao.tamanho as u16);
     let sequencia = Sucessor { tipo: TipoAresta::Sequencia, alvo_cpu: Some(seguinte) };
     match instrucao.mnemonico {
         Mnemonico::Jmp => {
             if instrucao.modo == ModoEndereco::Indireto {
-                vec![Sucessor { tipo: TipoAresta::Salto, alvo_cpu: None }]
+                vec![Sucessor {
+                    tipo: TipoAresta::Salto,
+                    alvo_cpu: alvo_indireto_constante(rom, instrucao.operando),
+                }]
             } else {
                 vec![Sucessor { tipo: TipoAresta::Salto, alvo_cpu: Some(instrucao.operando) }]
             }
@@ -201,7 +218,13 @@ fn sucessores(local: Local, instrucao: &Instrucao) -> Vec<Sucessor> {
             Sucessor { tipo: TipoAresta::Chamada, alvo_cpu: Some(instrucao.operando) },
             sequencia,
         ],
-        Mnemonico::Rts | Mnemonico::Rti | Mnemonico::Brk => Vec::new(),
+        Mnemonico::Rts | Mnemonico::Rti => Vec::new(),
+        // BRK empilha PC+2: o byte seguinte e assinatura e a continuacao
+        // apos o RTI do manipulador e PC+2, que precisa ser descoberta.
+        Mnemonico::Brk => vec![Sucessor {
+            tipo: TipoAresta::Sequencia,
+            alvo_cpu: Some(local.endereco.wrapping_add(2)),
+        }],
         mnemonico if mnemonico.eh_desvio_condicional() => vec![
             Sucessor {
                 tipo: TipoAresta::DesvioTomado,
@@ -239,6 +262,12 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
         }
     }
 
+    // Tabelas ja seguidas, para nao reprocessar a mesma a cada rodada.
+    let mut tabelas_processadas: BTreeSet<(Local, u16)> = BTreeSet::new();
+
+    // Descoberta e tabelas se alimentam: seguir uma tabela pode revelar
+    // codigo novo com outra tabela. Repete ate estabilizar.
+    loop {
     while let Some(local) = fila.iter().next().copied() {
         fila.remove(&local);
         if resultado.instrucoes.contains_key(&local) {
@@ -268,7 +297,10 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
         }
         resultado.instrucoes.insert(local, instrucao);
 
-        if instrucao.mnemonico == Mnemonico::Jmp && instrucao.modo == ModoEndereco::Indireto {
+        if instrucao.mnemonico == Mnemonico::Jmp
+            && instrucao.modo == ModoEndereco::Indireto
+            && alvo_indireto_constante(rom, instrucao.operando).is_none()
+        {
             resultado.saltos_indiretos_nao_resolvidos.insert(local);
         }
         if instrucao.mnemonico == Mnemonico::Brk {
@@ -277,7 +309,7 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
             ));
         }
 
-        for sucessor in sucessores(local, &instrucao) {
+        for sucessor in sucessores(rom, local, &instrucao) {
             match sucessor.alvo_cpu {
                 Some(alvo) => match local_de_endereco(rom, alvo) {
                     Some(destino) => {
@@ -303,14 +335,71 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
         }
     }
 
-    resultado.candidatos_tabela_salto = detectar_tabelas_salto(&resultado);
+    // Segue as entradas das tabelas detectadas nesta rodada.
+    let candidatos = detectar_tabelas_salto(&resultado);
+    for candidato in &candidatos {
+        if !tabelas_processadas.insert((candidato.local, candidato.tabela)) {
+            continue;
+        }
+        let seguidas = seguir_tabela_salto(rom, candidato, &mut resultado, &mut fila);
+        if seguidas > 0 {
+            resultado.avisos.insert(format!(
+                "{}: tabela de salto ({}) em ${:04X} seguida: {seguidas} entrada(s)",
+                candidato.local, candidato.idioma, candidato.tabela
+            ));
+        }
+    }
+    resultado.candidatos_tabela_salto = candidatos;
+    if fila.is_empty() {
+        break;
+    }
+    }
+
     resultado.blocos = montar_blocos(rom, &resultado);
     Ok(resultado)
 }
 
+/// Segue as entradas de uma tabela de salto detectada, enfileirando cada
+/// alvo valido como codigo. No truque do RTS a entrada guarda endereco-1
+/// (o RTS soma 1 ao retornar); no ponteiro de pagina zero, o endereco
+/// direto. Para na primeira entrada fora da ROM, que nao decodifica como
+/// instrucao, ou no limite de 256 entradas: o numero real de entradas e
+/// desconhecido, entao a tabela termina onde os dados deixam de parecer
+/// enderecos de codigo. Devolve quantas entradas foram seguidas.
+fn seguir_tabela_salto(
+    rom: &Rom,
+    candidato: &CandidatoTabelaSalto,
+    resultado: &mut Descoberta,
+    fila: &mut BTreeSet<Local>,
+) -> usize {
+    let mut seguidas = 0;
+    for indice in 0..256u16 {
+        let endereco_entrada = candidato.tabela.wrapping_add(indice * 2);
+        let Some(valor) = ler_u16(rom, endereco_entrada) else {
+            break;
+        };
+        let alvo = if candidato.idioma == "truque do RTS" {
+            valor.wrapping_add(1)
+        } else {
+            valor
+        };
+        let Some(destino) = local_de_endereco(rom, alvo) else {
+            break;
+        };
+        if instrucao_em(rom, destino.endereco).is_err() {
+            break;
+        }
+        resultado.funcoes.insert(destino);
+        if !resultado.instrucoes.contains_key(&destino) {
+            fila.insert(destino);
+        }
+        seguidas += 1;
+    }
+    seguidas
+}
+
 /// Detecta os dois idiomas classicos de tabela de salto. O candidato entra
-/// no relatorio como heuristica para revisao; nenhuma entrada da tabela e
-/// seguida automaticamente, porque o numero de entradas e desconhecido.
+/// no relatorio e as entradas sao seguidas por `seguir_tabela_salto`.
 fn detectar_tabelas_salto(descoberta: &Descoberta) -> Vec<CandidatoTabelaSalto> {
     let locais: Vec<Local> = descoberta.instrucoes.keys().copied().collect();
     let mut candidatos = Vec::new();
@@ -377,7 +466,7 @@ fn montar_blocos(rom: &Rom, descoberta: &Descoberta) -> Vec<Bloco> {
     let mut lideres: BTreeSet<Local> = descoberta.entradas.iter().map(|(_, local)| *local).collect();
     lideres.extend(descoberta.funcoes.iter().copied());
     for (local, instrucao) in &descoberta.instrucoes {
-        for sucessor in sucessores(*local, instrucao) {
+        for sucessor in sucessores(rom, *local, instrucao) {
             // Sequencia comum nao abre bloco; so a continuacao depois de
             // um JSR e lider (o desvio nao tomado ja entra pelo seu tipo).
             let abre_bloco = sucessor.tipo != TipoAresta::Sequencia
@@ -418,7 +507,7 @@ fn montar_blocos(rom: &Rom, descoberta: &Descoberta) -> Vec<Bloco> {
         let ultimo = *bloco.instrucoes.last().unwrap();
         let instrucao = descoberta.instrucoes[&ultimo];
         let mut vistos = BTreeSet::new();
-        for sucessor in sucessores(ultimo, &instrucao) {
+        for sucessor in sucessores(rom, ultimo, &instrucao) {
             if let Some(destino) = sucessor
                 .alvo_cpu
                 .and_then(|alvo| local_de_endereco(rom, alvo))
@@ -489,7 +578,7 @@ mod testes {
     }
 
     #[test]
-    fn detecta_truque_do_rts_sem_seguir_a_tabela() {
+    fn detecta_truque_do_rts_e_para_em_alvo_fora_da_rom() {
         let mut prg = vec![0u8; 32 * 1024];
         // LDA $C101,X / PHA / LDA $C100,X / PHA / RTS
         por(&mut prg, 0xc000, &[0xbd, 0x01, 0xc1, 0x48, 0xbd, 0x00, 0xc1, 0x48, 0x60]);
@@ -497,6 +586,126 @@ mod testes {
         let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
         assert_eq!(descoberta.candidatos_tabela_salto.len(), 1);
         assert_eq!(descoberta.candidatos_tabela_salto[0].tabela, 0xc100);
+    }
+
+    #[test]
+    fn segue_tabela_do_truque_do_rts() {
+        let mut prg = vec![0u8; 32 * 1024];
+        // LDA $C101,X / PHA / LDA $C100,X / PHA / RTS
+        por(&mut prg, 0xc000, &[0xbd, 0x01, 0xc1, 0x48, 0xbd, 0x00, 0xc1, 0x48, 0x60]);
+        // Tabela em $C100: entradas guardam endereco-1; a terceira e
+        // $0000, fora da ROM, e encerra a tabela.
+        por(&mut prg, 0xc100, &[0x00, 0xc2, 0x0f, 0xc2, 0x00, 0x00]);
+        por(&mut prg, 0xc201, &[0xa9, 0x01, 0x60]); // LDA #$01; RTS
+        por(&mut prg, 0xc210, &[0xa9, 0x02, 0x60]); // LDA #$02; RTS
+        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert_eq!(descoberta.candidatos_tabela_salto.len(), 1);
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc201 }));
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc210 }));
+        assert!(descoberta
+            .funcoes
+            .contains(&Local { banco: 1, endereco: 0xc201 }));
+    }
+
+    #[test]
+    fn segue_tabela_de_ponteiro_na_pagina_zero() {
+        let mut prg = vec![0u8; 32 * 1024];
+        // LDA $C100,X / STA $10 / LDA $C101,X / STA $11 / JMP ($0010)
+        // (tabela guarda endereco direto; idioma detectado pela forma
+        // LDA tab,X / STA ptr / LDA tab+1,X / STA ptr+1 / JMP (ptr))
+        por(
+            &mut prg,
+            0xc000,
+            &[
+                0xbd, 0x00, 0xc1, 0x85, 0x10, 0xbd, 0x01, 0xc1, 0x85, 0x11, 0x6c, 0x10,
+                0x00,
+            ],
+        );
+        por(&mut prg, 0xc100, &[0x00, 0xc3, 0x10, 0xc3, 0x00, 0x00]);
+        por(&mut prg, 0xc300, &[0xa9, 0x03, 0x60]);
+        por(&mut prg, 0xc310, &[0xa9, 0x04, 0x60]);
+        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert_eq!(descoberta.candidatos_tabela_salto.len(), 1);
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc300 }));
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc310 }));
+        // O JMP ($0010) em si continua dinamico: ponteiro na RAM.
+        assert_eq!(descoberta.saltos_indiretos_nao_resolvidos.len(), 1);
+    }
+
+    #[test]
+    fn tabela_seguida_pode_revelar_outra_tabela() {
+        let mut prg = vec![0u8; 32 * 1024];
+        // Despachante 1 (truque do RTS) -> tabela $C100 -> $C200.
+        por(&mut prg, 0xc000, &[0xbd, 0x01, 0xc1, 0x48, 0xbd, 0x00, 0xc1, 0x48, 0x60]);
+        por(&mut prg, 0xc100, &[0xff, 0xc1, 0x00, 0x00]); // $C200-1, fim
+        // Em $C200 mora o despachante 2, so descoberto via tabela 1.
+        por(&mut prg, 0xc200, &[0xbd, 0x01, 0xc4, 0x48, 0xbd, 0x00, 0xc4, 0x48, 0x60]);
+        por(&mut prg, 0xc400, &[0xff, 0xc4, 0x00, 0x00]); // $C500-1, fim
+        por(&mut prg, 0xc500, &[0xa9, 0x09, 0x60]);
+        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert_eq!(descoberta.candidatos_tabela_salto.len(), 2);
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc500 }));
+    }
+
+    #[test]
+    fn jmp_indireto_com_ponteiro_constante_e_resolvido() {
+        let mut prg = vec![0u8; 32 * 1024];
+        por(&mut prg, 0xc000, &[0x6c, 0x00, 0xc1]); // JMP ($C100)
+        por(&mut prg, 0xc100, &[0x00, 0xc2]); // ponteiro -> $C200
+        por(&mut prg, 0xc200, &[0xa9, 0x42, 0x4c, 0x02, 0xc2]); // LDA #$42; JMP $C202
+        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert!(descoberta.saltos_indiretos_nao_resolvidos.is_empty());
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc200 }));
+    }
+
+    #[test]
+    fn jmp_indireto_constante_respeita_bug_de_pagina() {
+        let mut prg = vec![0u8; 32 * 1024];
+        por(&mut prg, 0xc000, &[0x6c, 0xff, 0xc1]); // JMP ($C1FF)
+        // Byte baixo em $C1FF; byte alto vem de $C100 (bug de pagina),
+        // nao de $C200.
+        por(&mut prg, 0xc1ff, &[0x00]);
+        por(&mut prg, 0xc100, &[0xc3]);
+        por(&mut prg, 0xc200, &[0x99]); // isca: alto errado apontaria $9900
+        por(&mut prg, 0xc300, &[0x60]); // RTS no alvo certo $C300
+        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert!(descoberta.saltos_indiretos_nao_resolvidos.is_empty());
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc300 }));
+    }
+
+    #[test]
+    fn brk_descobre_continuacao_em_pc_mais_2() {
+        let mut prg = vec![0u8; 32 * 1024];
+        por(&mut prg, 0xc000, &[0x00, 0xea]); // BRK + byte de assinatura
+        por(&mut prg, 0xc002, &[0xa9, 0x07, 0x4c, 0x04, 0xc0]); // LDA #$07; JMP $C004
+        por(&mut prg, 0xc020, &[0x40]); // RTI (manipulador IRQ/BRK)
+        vetores(&mut prg, 0xc020, 0xc000, 0xc020);
+        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
+        assert!(descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc002 }));
+        assert!(!descoberta
+            .instrucoes
+            .contains_key(&Local { banco: 1, endereco: 0xc001 }));
     }
 
     #[test]

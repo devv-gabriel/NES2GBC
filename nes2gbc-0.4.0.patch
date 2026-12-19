@@ -1,0 +1,2194 @@
+diff --git a/README.md b/README.md
+index df107df..80a82bf 100644
+--- a/README.md
++++ b/README.md
+@@ -9,7 +9,22 @@ O desenho completo está em [`docs/arquitetura.md`](docs/arquitetura.md).
+ A interface principal é a **GUI Qt 6**: ROM de NES na entrada, ROM
+ `.gbc` na saída.
+ 
+-## Estado atual: 0.3.1 (M0–M4 para NROM, multi-banco; alvo: Antarctic Adventure)
++## Estado atual: 0.4.0 (M0–M4 para NROM, multi-banco; alvo: Antarctic Adventure)
++
++A 0.4.0 saiu de uma auditoria completa (tempo, vídeo, CPU/descoberta e
++build) depois de tela preta/branca e velocidade estranha num jogo real.
++Correções: despachante conhece o espelho de 16 KiB do NROM-128; tabelas
++de salto são seguidas e `JMP` indireto com ponteiro constante é
++resolvido; apresentação sem escrita em VRAM durante o desenho (janela
++preparada em buffer WRAM e transferida por GDMA no VBlank, OAM por DMA
++`FF46`, dirty granular — rolagem fina não recopia a janela); BG
++desligado mostra a cor de fundo, não branco; NMI é contador (quadros
++não coalescem), ligar NMI no VBlank dispara na hora, fronteira de
++opcode barata; sprite 0 em escala 144/240 com latch; simulador fiel
++(bloqueia VRAM/OAM/paleta por modo, HDMA com tempo, RAM externa com
++enable/banco); relatório com veredito explícito de risco; build limpo
++com deploy verificado. Sem precisão de ciclos do NES: o ritmo é o do
++código traduzido limitado pelos quadros, não o do hardware.
+ 
+ **Funciona hoje**
+ 
+diff --git a/crates/cli/src/main.rs b/crates/cli/src/main.rs
+index 719e848..164f499 100644
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -9,14 +9,17 @@ use std::fs;
+ use std::path::Path;
+ use std::process::ExitCode;
+ 
++const VERSAO: &str = "0.4.0";
++
+ fn uso() -> &'static str {
+-    "nes2gbc 0.3.1 - recompilador estatico NES -> Game Boy Color\n\
++    "nes2gbc 0.4.0 - recompilador estatico NES -> Game Boy Color\n\
+      \n\
+      USO:\n\
+      \x20 nes2gbc analisar <rom.nes> [--detalhes]\n\
+      \x20 nes2gbc explicar <rom.nes> <endereco>   (ex.: $C000 ou 0xC000)\n\
+      \x20 nes2gbc construir <rom.nes> <saida.gbc> [--sobrescrever]\n\
+      \x20 nes2gbc gerar-rom-teste <saida.nes>\n\
++     \x20 nes2gbc versao\n\
+      \x20 nes2gbc ajuda\n\
+      \n\
+      ESTADO: parser iNES/NES 2.0, decodificador 6502, descoberta de codigo\n\
+@@ -80,7 +83,21 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
+         println!("aviso: {} byte(s) extras apos PRG+CHR", cabecalho.bytes_extras);
+     }
+ 
+-    let descoberta = descobrir::descobrir(&rom).map_err(|erro| erro.to_string())?;
++    if cabecalho.mapper != 0 {
++        println!(
++            "RESULTADO: nao suportado - mapper {} ({}); esta versao so converte mapper 0 (NROM)",
++            cabecalho.mapper,
++            ines::nome_mapper(cabecalho.mapper)
++        );
++        return Ok(());
++    }
++    let descoberta = match descobrir::descobrir(&rom) {
++        Ok(descoberta) => descoberta,
++        Err(erro) => {
++            println!("RESULTADO: nao suportado - {erro}");
++            return Ok(());
++        }
++    };
+ 
+     print!("entradas:");
+     for (nome, local) in &descoberta.entradas {
+@@ -136,6 +153,42 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
+         }
+     }
+ 
++    // Veredito explicito, antes dos detalhes: convertivel nao e promessa
++    // de jogo perfeito, e risco nao e sucesso silencioso.
++    let mut motivos: Vec<String> = Vec::new();
++    if !descoberta.saltos_indiretos_nao_resolvidos.is_empty() {
++        motivos.push(format!(
++            "{} salto(s) indireto(s) nao resolvido(s)",
++            descoberta.saltos_indiretos_nao_resolvidos.len()
++        ));
++    }
++    if !descoberta.alvos_fora_da_rom.is_empty() {
++        motivos.push(format!(
++            "{} alvo(s) fora da ROM",
++            descoberta.alvos_fora_da_rom.len()
++        ));
++    }
++    if !descoberta.conflitos_sobreposicao.is_empty() {
++        motivos.push(format!(
++            "{} conflito(s) de sobreposicao",
++            descoberta.conflitos_sobreposicao.len()
++        ));
++    }
++    if !descoberta.candidatos_tabela_salto.is_empty() {
++        motivos.push(format!(
++            "{} candidato(s) a tabela de salto nao seguidos",
++            descoberta.candidatos_tabela_salto.len()
++        ));
++    }
++    if motivos.is_empty() {
++        println!("RESULTADO: convertivel sem risco conhecido (mapper 0/NROM)");
++    } else {
++        println!(
++            "RESULTADO: convertivel COM RISCO - {}. Gerar o .gbc nao garante que o jogo rode.",
++            motivos.join("; ")
++        );
++    }
++
+     if detalhes {
+         println!("\nfuncoes:");
+         for funcao in &descoberta.funcoes {
+@@ -214,7 +267,7 @@ fn explicar(caminho: &str, endereco_texto: &str) -> Result<(), String> {
+             ""
+         }
+     );
+-    println!("IR e codigo SM83 deste endereco: marco M2/M3, ainda nao implementados.");
++    println!("Este endereco entra na traducao opcode a opcode se for alcancado pela descoberta; confira o veredito do comando analisar.");
+     Ok(())
+ }
+ 
+@@ -295,7 +348,15 @@ fn construir(entrada: &str, saida: &str, sobrescrever: bool) -> Result<(), Strin
+         ));
+     }
+     let rom = ler_rom(entrada)?;
+-    let descoberta = descobrir::descobrir(&rom).map_err(|erro| erro.to_string())?;
++    if rom.cabecalho.mapper != 0 {
++        return Err(format!(
++            "RESULTADO: nao suportado - mapper {} ({}); esta versao so converte mapper 0 (NROM). Nenhum arquivo foi gerado.",
++            rom.cabecalho.mapper,
++            ines::nome_mapper(rom.cabecalho.mapper)
++        ));
++    }
++    let descoberta = descobrir::descobrir(&rom)
++        .map_err(|erro| format!("RESULTADO: nao suportado - {erro}. Nenhum arquivo foi gerado."))?;
+     let resultado = gerar::gerar(&rom, &descoberta).map_err(|erro| erro.to_string())?;
+     let temporario = format!("{saida}.tmp-nes2gbc");
+     fs::write(&temporario, &resultado.rom_gbc)
+@@ -329,6 +390,10 @@ fn executar(argumentos: &[String]) -> Result<(), String> {
+             println!("{}", uso());
+             Ok(())
+         }
++        [comando] if comando == "versao" || comando == "--versao" || comando == "-V" => {
++            println!("nes2gbc {VERSAO}");
++            Ok(())
++        }
+         [comando] if comando == "ajuda" || comando == "--help" || comando == "-h" => {
+             println!("{}", uso());
+             Ok(())
+diff --git a/crates/descobrir/src/lib.rs b/crates/descobrir/src/lib.rs
+index 4e20816..6cbc818 100644
+--- a/crates/descobrir/src/lib.rs
++++ b/crates/descobrir/src/lib.rs
+@@ -186,13 +186,30 @@ struct Sucessor {
+     alvo_cpu: Option<u16>,
+ }
+ 
+-fn sucessores(local: Local, instrucao: &Instrucao) -> Vec<Sucessor> {
++/// Resolve `JMP (ponteiro)` quando o ponteiro e constante na PRG: o alvo
++/// esta escrito no ROM e pode ser seguido estaticamente, com o bug de
++/// pagina do 6502 original (o byte alto vem do inicio da mesma pagina).
++/// Ponteiro fora da PRG (RAM/pagina zero) e dinamico: devolve `None`.
++fn alvo_indireto_constante(rom: &Rom, ponteiro: u16) -> Option<u16> {
++    if ponteiro < 0x8000 {
++        return None;
++    }
++    let baixo = byte_em(rom, local_de_endereco(rom, ponteiro)?);
++    let endereco_alto = (ponteiro & 0xff00) | (ponteiro.wrapping_add(1) & 0x00ff);
++    let alto = byte_em(rom, local_de_endereco(rom, endereco_alto)?);
++    Some(u16::from_le_bytes([baixo, alto]))
++}
++
++fn sucessores(rom: &Rom, local: Local, instrucao: &Instrucao) -> Vec<Sucessor> {
+     let seguinte = local.endereco.wrapping_add(instrucao.tamanho as u16);
+     let sequencia = Sucessor { tipo: TipoAresta::Sequencia, alvo_cpu: Some(seguinte) };
+     match instrucao.mnemonico {
+         Mnemonico::Jmp => {
+             if instrucao.modo == ModoEndereco::Indireto {
+-                vec![Sucessor { tipo: TipoAresta::Salto, alvo_cpu: None }]
++                vec![Sucessor {
++                    tipo: TipoAresta::Salto,
++                    alvo_cpu: alvo_indireto_constante(rom, instrucao.operando),
++                }]
+             } else {
+                 vec![Sucessor { tipo: TipoAresta::Salto, alvo_cpu: Some(instrucao.operando) }]
+             }
+@@ -201,7 +218,13 @@ fn sucessores(local: Local, instrucao: &Instrucao) -> Vec<Sucessor> {
+             Sucessor { tipo: TipoAresta::Chamada, alvo_cpu: Some(instrucao.operando) },
+             sequencia,
+         ],
+-        Mnemonico::Rts | Mnemonico::Rti | Mnemonico::Brk => Vec::new(),
++        Mnemonico::Rts | Mnemonico::Rti => Vec::new(),
++        // BRK empilha PC+2: o byte seguinte e assinatura e a continuacao
++        // apos o RTI do manipulador e PC+2, que precisa ser descoberta.
++        Mnemonico::Brk => vec![Sucessor {
++            tipo: TipoAresta::Sequencia,
++            alvo_cpu: Some(local.endereco.wrapping_add(2)),
++        }],
+         mnemonico if mnemonico.eh_desvio_condicional() => vec![
+             Sucessor {
+                 tipo: TipoAresta::DesvioTomado,
+@@ -239,6 +262,12 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
+         }
+     }
+ 
++    // Tabelas ja seguidas, para nao reprocessar a mesma a cada rodada.
++    let mut tabelas_processadas: BTreeSet<(Local, u16)> = BTreeSet::new();
++
++    // Descoberta e tabelas se alimentam: seguir uma tabela pode revelar
++    // codigo novo com outra tabela. Repete ate estabilizar.
++    loop {
+     while let Some(local) = fila.iter().next().copied() {
+         fila.remove(&local);
+         if resultado.instrucoes.contains_key(&local) {
+@@ -268,7 +297,10 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
+         }
+         resultado.instrucoes.insert(local, instrucao);
+ 
+-        if instrucao.mnemonico == Mnemonico::Jmp && instrucao.modo == ModoEndereco::Indireto {
++        if instrucao.mnemonico == Mnemonico::Jmp
++            && instrucao.modo == ModoEndereco::Indireto
++            && alvo_indireto_constante(rom, instrucao.operando).is_none()
++        {
+             resultado.saltos_indiretos_nao_resolvidos.insert(local);
+         }
+         if instrucao.mnemonico == Mnemonico::Brk {
+@@ -277,7 +309,7 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
+             ));
+         }
+ 
+-        for sucessor in sucessores(local, &instrucao) {
++        for sucessor in sucessores(rom, local, &instrucao) {
+             match sucessor.alvo_cpu {
+                 Some(alvo) => match local_de_endereco(rom, alvo) {
+                     Some(destino) => {
+@@ -303,14 +335,71 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
+         }
+     }
+ 
+-    resultado.candidatos_tabela_salto = detectar_tabelas_salto(&resultado);
++    // Segue as entradas das tabelas detectadas nesta rodada.
++    let candidatos = detectar_tabelas_salto(&resultado);
++    for candidato in &candidatos {
++        if !tabelas_processadas.insert((candidato.local, candidato.tabela)) {
++            continue;
++        }
++        let seguidas = seguir_tabela_salto(rom, candidato, &mut resultado, &mut fila);
++        if seguidas > 0 {
++            resultado.avisos.insert(format!(
++                "{}: tabela de salto ({}) em ${:04X} seguida: {seguidas} entrada(s)",
++                candidato.local, candidato.idioma, candidato.tabela
++            ));
++        }
++    }
++    resultado.candidatos_tabela_salto = candidatos;
++    if fila.is_empty() {
++        break;
++    }
++    }
++
+     resultado.blocos = montar_blocos(rom, &resultado);
+     Ok(resultado)
+ }
+ 
++/// Segue as entradas de uma tabela de salto detectada, enfileirando cada
++/// alvo valido como codigo. No truque do RTS a entrada guarda endereco-1
++/// (o RTS soma 1 ao retornar); no ponteiro de pagina zero, o endereco
++/// direto. Para na primeira entrada fora da ROM, que nao decodifica como
++/// instrucao, ou no limite de 256 entradas: o numero real de entradas e
++/// desconhecido, entao a tabela termina onde os dados deixam de parecer
++/// enderecos de codigo. Devolve quantas entradas foram seguidas.
++fn seguir_tabela_salto(
++    rom: &Rom,
++    candidato: &CandidatoTabelaSalto,
++    resultado: &mut Descoberta,
++    fila: &mut BTreeSet<Local>,
++) -> usize {
++    let mut seguidas = 0;
++    for indice in 0..256u16 {
++        let endereco_entrada = candidato.tabela.wrapping_add(indice * 2);
++        let Some(valor) = ler_u16(rom, endereco_entrada) else {
++            break;
++        };
++        let alvo = if candidato.idioma == "truque do RTS" {
++            valor.wrapping_add(1)
++        } else {
++            valor
++        };
++        let Some(destino) = local_de_endereco(rom, alvo) else {
++            break;
++        };
++        if instrucao_em(rom, destino.endereco).is_err() {
++            break;
++        }
++        resultado.funcoes.insert(destino);
++        if !resultado.instrucoes.contains_key(&destino) {
++            fila.insert(destino);
++        }
++        seguidas += 1;
++    }
++    seguidas
++}
++
+ /// Detecta os dois idiomas classicos de tabela de salto. O candidato entra
+-/// no relatorio como heuristica para revisao; nenhuma entrada da tabela e
+-/// seguida automaticamente, porque o numero de entradas e desconhecido.
++/// no relatorio e as entradas sao seguidas por `seguir_tabela_salto`.
+ fn detectar_tabelas_salto(descoberta: &Descoberta) -> Vec<CandidatoTabelaSalto> {
+     let locais: Vec<Local> = descoberta.instrucoes.keys().copied().collect();
+     let mut candidatos = Vec::new();
+@@ -377,7 +466,7 @@ fn montar_blocos(rom: &Rom, descoberta: &Descoberta) -> Vec<Bloco> {
+     let mut lideres: BTreeSet<Local> = descoberta.entradas.iter().map(|(_, local)| *local).collect();
+     lideres.extend(descoberta.funcoes.iter().copied());
+     for (local, instrucao) in &descoberta.instrucoes {
+-        for sucessor in sucessores(*local, instrucao) {
++        for sucessor in sucessores(rom, *local, instrucao) {
+             // Sequencia comum nao abre bloco; so a continuacao depois de
+             // um JSR e lider (o desvio nao tomado ja entra pelo seu tipo).
+             let abre_bloco = sucessor.tipo != TipoAresta::Sequencia
+@@ -418,7 +507,7 @@ fn montar_blocos(rom: &Rom, descoberta: &Descoberta) -> Vec<Bloco> {
+         let ultimo = *bloco.instrucoes.last().unwrap();
+         let instrucao = descoberta.instrucoes[&ultimo];
+         let mut vistos = BTreeSet::new();
+-        for sucessor in sucessores(ultimo, &instrucao) {
++        for sucessor in sucessores(rom, ultimo, &instrucao) {
+             if let Some(destino) = sucessor
+                 .alvo_cpu
+                 .and_then(|alvo| local_de_endereco(rom, alvo))
+@@ -489,7 +578,7 @@ mod testes {
+     }
+ 
+     #[test]
+-    fn detecta_truque_do_rts_sem_seguir_a_tabela() {
++    fn detecta_truque_do_rts_e_para_em_alvo_fora_da_rom() {
+         let mut prg = vec![0u8; 32 * 1024];
+         // LDA $C101,X / PHA / LDA $C100,X / PHA / RTS
+         por(&mut prg, 0xc000, &[0xbd, 0x01, 0xc1, 0x48, 0xbd, 0x00, 0xc1, 0x48, 0x60]);
+@@ -499,6 +588,126 @@ mod testes {
+         assert_eq!(descoberta.candidatos_tabela_salto[0].tabela, 0xc100);
+     }
+ 
++    #[test]
++    fn segue_tabela_do_truque_do_rts() {
++        let mut prg = vec![0u8; 32 * 1024];
++        // LDA $C101,X / PHA / LDA $C100,X / PHA / RTS
++        por(&mut prg, 0xc000, &[0xbd, 0x01, 0xc1, 0x48, 0xbd, 0x00, 0xc1, 0x48, 0x60]);
++        // Tabela em $C100: entradas guardam endereco-1; a terceira e
++        // $0000, fora da ROM, e encerra a tabela.
++        por(&mut prg, 0xc100, &[0x00, 0xc2, 0x0f, 0xc2, 0x00, 0x00]);
++        por(&mut prg, 0xc201, &[0xa9, 0x01, 0x60]); // LDA #$01; RTS
++        por(&mut prg, 0xc210, &[0xa9, 0x02, 0x60]); // LDA #$02; RTS
++        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
++        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
++        assert_eq!(descoberta.candidatos_tabela_salto.len(), 1);
++        assert!(descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc201 }));
++        assert!(descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc210 }));
++        assert!(descoberta
++            .funcoes
++            .contains(&Local { banco: 1, endereco: 0xc201 }));
++    }
++
++    #[test]
++    fn segue_tabela_de_ponteiro_na_pagina_zero() {
++        let mut prg = vec![0u8; 32 * 1024];
++        // LDA $C100,X / STA $10 / LDA $C101,X / STA $11 / JMP ($0010)
++        // (tabela guarda endereco direto; idioma detectado pela forma
++        // LDA tab,X / STA ptr / LDA tab+1,X / STA ptr+1 / JMP (ptr))
++        por(
++            &mut prg,
++            0xc000,
++            &[
++                0xbd, 0x00, 0xc1, 0x85, 0x10, 0xbd, 0x01, 0xc1, 0x85, 0x11, 0x6c, 0x10,
++                0x00,
++            ],
++        );
++        por(&mut prg, 0xc100, &[0x00, 0xc3, 0x10, 0xc3, 0x00, 0x00]);
++        por(&mut prg, 0xc300, &[0xa9, 0x03, 0x60]);
++        por(&mut prg, 0xc310, &[0xa9, 0x04, 0x60]);
++        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
++        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
++        assert_eq!(descoberta.candidatos_tabela_salto.len(), 1);
++        assert!(descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc300 }));
++        assert!(descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc310 }));
++        // O JMP ($0010) em si continua dinamico: ponteiro na RAM.
++        assert_eq!(descoberta.saltos_indiretos_nao_resolvidos.len(), 1);
++    }
++
++    #[test]
++    fn tabela_seguida_pode_revelar_outra_tabela() {
++        let mut prg = vec![0u8; 32 * 1024];
++        // Despachante 1 (truque do RTS) -> tabela $C100 -> $C200.
++        por(&mut prg, 0xc000, &[0xbd, 0x01, 0xc1, 0x48, 0xbd, 0x00, 0xc1, 0x48, 0x60]);
++        por(&mut prg, 0xc100, &[0xff, 0xc1, 0x00, 0x00]); // $C200-1, fim
++        // Em $C200 mora o despachante 2, so descoberto via tabela 1.
++        por(&mut prg, 0xc200, &[0xbd, 0x01, 0xc4, 0x48, 0xbd, 0x00, 0xc4, 0x48, 0x60]);
++        por(&mut prg, 0xc400, &[0xff, 0xc4, 0x00, 0x00]); // $C500-1, fim
++        por(&mut prg, 0xc500, &[0xa9, 0x09, 0x60]);
++        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
++        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
++        assert_eq!(descoberta.candidatos_tabela_salto.len(), 2);
++        assert!(descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc500 }));
++    }
++
++    #[test]
++    fn jmp_indireto_com_ponteiro_constante_e_resolvido() {
++        let mut prg = vec![0u8; 32 * 1024];
++        por(&mut prg, 0xc000, &[0x6c, 0x00, 0xc1]); // JMP ($C100)
++        por(&mut prg, 0xc100, &[0x00, 0xc2]); // ponteiro -> $C200
++        por(&mut prg, 0xc200, &[0xa9, 0x42, 0x4c, 0x02, 0xc2]); // LDA #$42; JMP $C202
++        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
++        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
++        assert!(descoberta.saltos_indiretos_nao_resolvidos.is_empty());
++        assert!(descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc200 }));
++    }
++
++    #[test]
++    fn jmp_indireto_constante_respeita_bug_de_pagina() {
++        let mut prg = vec![0u8; 32 * 1024];
++        por(&mut prg, 0xc000, &[0x6c, 0xff, 0xc1]); // JMP ($C1FF)
++        // Byte baixo em $C1FF; byte alto vem de $C100 (bug de pagina),
++        // nao de $C200.
++        por(&mut prg, 0xc1ff, &[0x00]);
++        por(&mut prg, 0xc100, &[0xc3]);
++        por(&mut prg, 0xc200, &[0x99]); // isca: alto errado apontaria $9900
++        por(&mut prg, 0xc300, &[0x60]); // RTS no alvo certo $C300
++        vetores(&mut prg, 0xc000, 0xc000, 0xc000);
++        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
++        assert!(descoberta.saltos_indiretos_nao_resolvidos.is_empty());
++        assert!(descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc300 }));
++    }
++
++    #[test]
++    fn brk_descobre_continuacao_em_pc_mais_2() {
++        let mut prg = vec![0u8; 32 * 1024];
++        por(&mut prg, 0xc000, &[0x00, 0xea]); // BRK + byte de assinatura
++        por(&mut prg, 0xc002, &[0xa9, 0x07, 0x4c, 0x04, 0xc0]); // LDA #$07; JMP $C004
++        por(&mut prg, 0xc020, &[0x40]); // RTI (manipulador IRQ/BRK)
++        vetores(&mut prg, 0xc020, 0xc000, 0xc020);
++        let descoberta = descobrir(&rom_com_programa(prg, 0)).unwrap();
++        assert!(descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc002 }));
++        assert!(!descoberta
++            .instrucoes
++            .contains_key(&Local { banco: 1, endereco: 0xc001 }));
++    }
++
+     #[test]
+     fn nrom_16k_canoniza_espelho() {
+         let mut prg = vec![0u8; 16 * 1024];
+diff --git a/crates/gerar/src/estado.rs b/crates/gerar/src/estado.rs
+index aa16f76..3f61b3c 100644
+--- a/crates/gerar/src/estado.rs
++++ b/crates/gerar/src/estado.rs
+@@ -68,3 +68,10 @@ pub const DESP_SEGMENTO: u16 = 0xcb13; // u16
+ pub const ROLAGEM_BASE_X: u16 = 0xcb15; // u16
+ pub const ROLAGEM_BASE_Y: u16 = 0xcb17; // u16
+ pub const LCDC_SALVO: u16 = 0xcb19;
++pub const VIDEO_FONTE: u16 = 0xcb1a; // u16
++pub const VIDEO_RESTO: u16 = 0xcb1c;
++pub const VIDEO_CACHE_ATRIBUTO: u16 = 0xcb1d;
++pub const VIDEO_SUJO_ATUAL: u16 = 0xcb20;
++pub const OAM_BUFFER_GBC: u16 = 0xcd00; // 160 bytes, fonte do DMA FF46
++pub const JANELA_BUFFER: u16 = 0xcc00; // 1 KiB, fonte do GDMA da janela
++pub const VBLANK_TOTAL: u16 = 0xcb21;
+diff --git a/crates/gerar/src/lib.rs b/crates/gerar/src/lib.rs
+index d23a16b..78f5ffc 100644
+--- a/crates/gerar/src/lib.rs
++++ b/crates/gerar/src/lib.rs
+@@ -338,6 +338,54 @@ pub fn gerar(rom: &Rom, descoberta: &Descoberta) -> Result<ResultadoGeracao, Err
+             descoberta.alvos_fora_da_rom.len()
+         ));
+     }
++    relatorio.push_str(&format!(
++        "\ncobertura: {} de {} bytes da PRG classificados como codigo ({:.2}%); \
++         blocos: {}; funcoes: {}; conflitos de sobreposicao: {}; \
++         candidatos a tabela de salto: {}; avisos da descoberta: {}",
++        descoberta.bytes_codigo.len(),
++        descoberta.total_prg,
++        descoberta.cobertura_percentual(),
++        descoberta.blocos.len(),
++        descoberta.funcoes.len(),
++        descoberta.conflitos_sobreposicao.len(),
++        descoberta.candidatos_tabela_salto.len(),
++        descoberta.avisos.len()
++    ));
++    // Veredito explicito: gerar arquivo nao e o mesmo que converter bem.
++    let mut motivos: Vec<String> = Vec::new();
++    if !descoberta.saltos_indiretos_nao_resolvidos.is_empty() {
++        motivos.push(format!(
++            "{} salto(s) indireto(s) nao resolvido(s)",
++            descoberta.saltos_indiretos_nao_resolvidos.len()
++        ));
++    }
++    if !descoberta.alvos_fora_da_rom.is_empty() {
++        motivos.push(format!(
++            "{} alvo(s) fora da ROM",
++            descoberta.alvos_fora_da_rom.len()
++        ));
++    }
++    if !descoberta.conflitos_sobreposicao.is_empty() {
++        motivos.push(format!(
++            "{} conflito(s) de sobreposicao",
++            descoberta.conflitos_sobreposicao.len()
++        ));
++    }
++    if !descoberta.candidatos_tabela_salto.is_empty() {
++        motivos.push(format!(
++            "{} candidato(s) a tabela de salto nao seguidos",
++            descoberta.candidatos_tabela_salto.len()
++        ));
++    }
++    if motivos.is_empty() {
++        relatorio.push_str("\nRESULTADO: gerado sem risco conhecido");
++    } else {
++        relatorio.push_str(&format!(
++            "\nRESULTADO: gerado COM RISCO - {}. O arquivo existe, mas pode travar, \
++             ficar em tela preta/branca ou perder trechos do jogo.",
++            motivos.join("; ")
++        ));
++    }
+ 
+     Ok(ResultadoGeracao {
+         rom_gbc,
+diff --git a/crates/gerar/src/runtime.rs b/crates/gerar/src/runtime.rs
+index 10fa794..49472ee 100644
+--- a/crates/gerar/src/runtime.rs
++++ b/crates/gerar/src/runtime.rs
+@@ -223,7 +223,10 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_a_mem(NMI_PENDENTE);
+     m.or_r(REG_A);
+     m.ret_cond(COND_Z);
+-    m.xor_r(REG_A);
++    // Contador, nao booleano: VBlanks que passam durante aplicar_video
++    // nao coalescem; sao entregues um a um (catch-up), sem perder
++    // quadros de logica/musica silenciosamente.
++    m.dec_r(REG_A);
+     m.ld_mem_a(NMI_PENDENTE);
+     m.push_hl();
+     m.call_rotulo("aplicar_video");
+@@ -249,10 +252,17 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
+     // Vetor de VBlank do GBC aponta para ca (preenchido no layout).
+     m.rotulo("rotina_vblank");
+     m.push_af();
+-    m.ld_r_imm(REG_A, 1);
++    m.ld_a_mem(NMI_PENDENTE);
++    m.cp_imm(4);
++    m.jp_cond_rotulo(COND_NC, "vblank_contador_cheio");
++    m.inc_r(REG_A);
+     m.ld_mem_a(NMI_PENDENTE);
++    m.rotulo("vblank_contador_cheio");
++    m.ld_a_mem(VBLANK_TOTAL);
++    m.inc_r(REG_A);
++    m.ld_mem_a(VBLANK_TOTAL);
+     m.ld_r_imm(REG_A, 0x80);
+-    m.ld_mem_a(PPU_ESTADO);
++    m.ld_mem_a(PPU_ESTADO); // vblank setado, sprite 0 limpo
+     m.pop_af();
+     m.reti();
+ }
+@@ -370,6 +380,19 @@ fn montar_despachante(m: &mut Montador, config: ConfigRuntime) {
+     m.jp_rotulo("despachar_segmento");
+     m.rotulo("despachar_nao_achou");
+     m.pop_hl();
++    // Espelho de 16K: destino em $8000-$BFFF pode estar traduzido na
++    // janela alta $C000-$FFFF (canonizacao da descoberta). Tenta de novo
++    // com o bit 14 ligado; se ja estava na janela alta, e armadilha.
++    m.ld_r_r(REG_A, REG_H);
++    m.cp_imm(0x80);
++    m.jp_cond_rotulo(COND_C, "despachar_armadilha");
++    m.cp_imm(0xc0);
++    m.jp_cond_rotulo(COND_NC, "despachar_armadilha");
++    m.ld_r_r(REG_A, REG_H);
++    m.or_imm(0x40);
++    m.ld_r_r(REG_H, REG_A);
++    m.jp_rotulo("despachar");
++    m.rotulo("despachar_armadilha");
+     m.ld_r_r(REG_A, REG_H);
+     m.ld_mem_a(TEMP2);
+     m.ld_r_r(REG_A, REG_L);
+@@ -638,7 +661,8 @@ fn montar_memoria(m: &mut Montador, config: ConfigRuntime) {
+     m.inc_hl();
+     m.dec_r(REG_B);
+     m.jp_cond_rotulo(COND_NZ, "dma_laco");
+-    m.ld_r_imm(REG_A, 1);
++    m.ld_a_mem(VIDEO_SUJO);
++    m.or_imm(0x01);
+     m.ld_mem_a(VIDEO_SUJO);
+     m.ret();
+ }
+@@ -672,15 +696,40 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_a_mem(OAM_NES);
+     m.cp_imm(239);
+     m.jp_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
+-    m.ldh_a_imm(0x44);
+-    m.ld_r_r(REG_C, REG_A);
++    // Limiar em linhas do GBC: (Y+1) * 144/240 = (Y+1)*3/5. Sem a
++    // escala, o hit disparava a ~60% da posicao pretendida.
+     m.ld_a_mem(OAM_NES);
+     m.inc_r(REG_A);
+-    m.cp_r(REG_C);
+-    m.jp_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
++    m.ld_r_r(REG_C, REG_A);
++    m.add_a_r(REG_C);
++    m.add_a_r(REG_C); // A = (Y+1)*3 (pode passar de 255: usa carry)
++    m.ld_r_r(REG_C, REG_A);
++    m.ld_r_imm(REG_D, 0);
++    m.jp_cond_rotulo(COND_NC, "sprite0_sem_carry");
++    m.ld_r_imm(REG_D, 1);
++    m.rotulo("sprite0_sem_carry");
++    // Divide DC por 5 subtraindo; quociente em E (maximo 144).
++    m.ld_r_imm(REG_E, 0);
++    m.rotulo("sprite0_divide");
+     m.ld_r_r(REG_A, REG_C);
+-    m.cp_imm(240);
++    m.sub_imm(5);
++    m.ld_r_r(REG_C, REG_A);
++    m.ld_r_r(REG_A, REG_D);
++    m.sbc_a_imm(0);
++    m.ld_r_r(REG_D, REG_A);
++    m.jp_cond_rotulo(COND_C, "sprite0_limiar_pronto");
++    m.inc_r(REG_E);
++    m.jp_rotulo("sprite0_divide");
++    m.rotulo("sprite0_limiar_pronto");
++    m.ldh_a_imm(0x44); // LY
++    m.cp_r(REG_E);
++    m.jp_cond_rotulo(COND_C, "ler_ppu_estado_fim");
++    m.cp_imm(144);
+     m.jp_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
++    // Latch: fica setado ate o inicio do proximo quadro.
++    m.ld_a_mem(PPU_ESTADO);
++    m.or_imm(0x40);
++    m.ld_mem_a(PPU_ESTADO);
+     m.ld_r_r(REG_A, REG_B);
+     m.or_imm(0x40);
+     m.ld_r_r(REG_B, REG_A);
+@@ -886,8 +935,24 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
+     m.jp_cond_rotulo(COND_Z, "escrever_ppu_dados");
+     m.ret();
+     m.rotulo("escrever_ppu_ctrl");
++    m.ld_a_mem(PPU_CTRL);
++    m.ld_r_r(REG_B, REG_A);
+     m.ld_a_mem(TEMP1);
+     m.ld_mem_a(PPU_CTRL);
++    // Ligar o NMI (bit7 0->1) durante o VBlank dispara na hora, como
++    // no hardware; nao espera o proximo quadro.
++    m.bit_r(7, REG_A);
++    m.jp_cond_rotulo(COND_Z, "ctrl_sem_nmi_novo");
++    m.ld_r_r(REG_A, REG_B);
++    m.bit_r(7, REG_A);
++    m.jp_cond_rotulo(COND_NZ, "ctrl_sem_nmi_novo");
++    m.ld_a_mem(PPU_ESTADO);
++    m.bit_r(7, REG_A);
++    m.jp_cond_rotulo(COND_Z, "ctrl_sem_nmi_novo");
++    m.ld_a_mem(NMI_PENDENTE);
++    m.inc_r(REG_A);
++    m.ld_mem_a(NMI_PENDENTE);
++    m.rotulo("ctrl_sem_nmi_novo");
+     m.call_rotulo("aplicar_rolagem_imediata");
+     m.jp_rotulo("video_sujo_e_volta");
+     m.rotulo("escrever_ppu_mascara");
+@@ -917,14 +982,14 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_r_imm(REG_A, 1);
+     m.ld_mem_a(PPU_ALTERNANCIA);
+     m.call_rotulo("aplicar_rolagem_imediata");
+-    m.jp_rotulo("video_sujo_e_volta");
++    m.jp_rotulo("video_rolagem_suja_e_volta");
+     m.rotulo("rolagem_y");
+     m.ld_a_mem(TEMP1);
+     m.ld_mem_a(ROLAGEM_Y);
+     m.xor_r(REG_A);
+     m.ld_mem_a(PPU_ALTERNANCIA);
+     m.call_rotulo("aplicar_rolagem_imediata");
+-    m.jp_rotulo("video_sujo_e_volta");
++    m.jp_rotulo("video_rolagem_suja_e_volta");
+     m.rotulo("escrever_ppu_endereco");
+     m.ld_a_mem(PPU_ALTERNANCIA);
+     m.or_r(REG_A);
+@@ -942,7 +1007,13 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_mem_a(PPU_ALTERNANCIA);
+     m.ret();
+     m.rotulo("video_sujo_e_volta");
+-    m.ld_r_imm(REG_A, 1);
++    m.ld_a_mem(VIDEO_SUJO);
++    m.or_imm(0x01);
++    m.ld_mem_a(VIDEO_SUJO);
++    m.ret();
++    m.rotulo("video_rolagem_suja_e_volta");
++    m.ld_a_mem(VIDEO_SUJO);
++    m.or_imm(0x02);
+     m.ld_mem_a(VIDEO_SUJO);
+     m.ret();
+ 
+@@ -978,7 +1049,8 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_a_mem(TEMP1);
+     m.ld_r_r(REG_HL, REG_A);
+     m.rotulo("escrever_dados_fim");
+-    m.ld_r_imm(REG_A, 1);
++    m.ld_a_mem(VIDEO_SUJO);
++    m.or_imm(0x01);
+     m.ld_mem_a(VIDEO_SUJO);
+     m.jp_rotulo("incrementar_endereco_ppu");
+ }
+@@ -1000,25 +1072,13 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_a_mem(VIDEO_SUJO);
+     m.or_r(REG_A);
+     m.ret_cond(COND_Z);
++    m.ld_mem_a(VIDEO_SUJO_ATUAL);
+     m.xor_r(REG_A);
+     m.ld_mem_a(VIDEO_SUJO);
+-    // Desliga a LCD durante a copia: em hardware/emulador fiel, escrita
+-    // em VRAM/OAM/paleta durante o desenho e ignorada, e a copia da
+-    // janela nao cabe no VBlank. Sem isto a tela fica preta fora do
+-    // simulador. Religa no fim com o LCDC calculado abaixo.
+-    m.ldh_a_imm(0x40);
+-    m.and_imm(0x7f);
+-    m.ldh_imm_a(0x40);
+-    // LCDC: ligado, tiles $8000, mapa $9800; BG/sprites pela mascara;
+-    // sprite 8x16 pelo ctrl bit5.
+-    m.ld_r_imm(REG_B, 0x90);
+-    m.ld_a_mem(PPU_MASCARA);
+-    m.bit_r(3, REG_A);
+-    m.jp_cond_rotulo(COND_Z, "video_sem_bg");
+-    m.ld_r_r(REG_A, REG_B);
+-    m.or_imm(0x01);
+-    m.ld_r_r(REG_B, REG_A);
+-    m.rotulo("video_sem_bg");
++    // LCDC: ligado, tiles $8000, mapa $9800, BG sempre ligado no GBC
++    // (BG desligado no NES vira cor de fundo via paleta, nao branco);
++    // sprites pela mascara; sprite 8x16 pelo ctrl bit5.
++    m.ld_r_imm(REG_B, 0x91);
+     m.ld_a_mem(PPU_MASCARA);
+     m.bit_r(4, REG_A);
+     m.jp_cond_rotulo(COND_Z, "video_sem_sprites");
+@@ -1034,7 +1094,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_r_r(REG_B, REG_A);
+     m.rotulo("video_sprite_8x8");
+     m.ld_r_r(REG_A, REG_B);
+-    m.ld_mem_a(LCDC_SALVO);
++    m.ldh_imm_a(0x40);
+     // Rolagem fina; a parte grossa ja foi para a copia da janela.
+     m.ld_a_mem(PPU_CTRL);
+     m.bit_r(0, REG_A);
+@@ -1047,6 +1107,17 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_a_mem(ROLAGEM_Y);
+     m.and_imm(0x07);
+     m.ldh_imm_a(0x42);
++    // So rolagem mudou: SCX/SCY bastam, sem recopiar a janela inteira.
++    // A origem em tiles continua a da base enquanto o jogo nao cruzar
++    // um tile; cruzando, a proxima escrita estrutural recopiar. Para
++    // nao perder o cruzamento, comparamos a origem com a base.
++    m.ld_a_mem(VIDEO_SUJO_ATUAL);
++    m.bit_r(0, REG_A);
++    m.jp_cond_rotulo(COND_NZ, "video_completo");
++    m.call_rotulo("origem_mudou");
++    m.or_r(REG_A);
++    m.ret_cond(COND_Z);
++    m.rotulo("video_completo");
+     // Registra a rolagem total desta copia: e a base do split de meio
+     // de quadro (HUD fixo + area rolando, via sprite 0 ou temporizacao).
+     m.ld_a_mem(ROLAGEM_X);
+@@ -1080,16 +1151,121 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
+     m.rotulo("video_base_y_pronta");
+     m.call_rotulo("aplicar_paletas");
+     m.call_rotulo("aplicar_oam");
++    // Janela: prepara no buffer WRAM durante o quadro visivel e
++    // transfere por GDMA no VBlank seguinte. Escrita direta em VRAM
++    // durante o desenho e ignorada no hardware; desligar a LCD
++    // deixava a tela branca; HDMA HBlank com espera travava o jogo.
+     m.xor_r(REG_A);
+     m.ld_mem_a(VIDEO_MODO);
+     m.call_rotulo("copiar_janela");
++    m.call_rotulo("esperar_proximo_vblank");
++    m.xor_r(REG_A);
++    m.call_rotulo("transferir_janela_gdma");
+     m.ld_r_imm(REG_A, 1);
+     m.ld_mem_a(VIDEO_MODO);
+     m.call_rotulo("copiar_janela");
++    m.call_rotulo("esperar_proximo_vblank");
++    m.ld_r_imm(REG_A, 1);
++    m.call_rotulo("transferir_janela_gdma");
+     m.xor_r(REG_A);
+     m.ldh_imm_a(0x4f);
+-    m.ld_a_mem(LCDC_SALVO);
+-    m.ldh_imm_a(0x40);
++    m.ret();
++
++    // Espera o contador de VBlank avancar (HALT, sem busy-wait).
++    m.rotulo("esperar_proximo_vblank");
++    m.ld_a_mem(VBLANK_TOTAL);
++    m.ld_r_r(REG_B, REG_A);
++    m.rotulo("esperar_vblank_laco");
++    m.halt();
++    m.ld_a_mem(VBLANK_TOTAL);
++    m.cp_r(REG_B);
++    m.jp_cond_rotulo(COND_Z, "esperar_vblank_laco");
++    m.ret();
++
++    // transferir_janela_gdma: A = banco VRAM destino (0 tiles, 1 attrs).
++    m.rotulo("transferir_janela_gdma");
++    m.ldh_imm_a(0x4f);
++    m.ld_r_imm(REG_A, (JANELA_BUFFER >> 8) as u8);
++    m.ldh_imm_a(0x51);
++    m.xor_r(REG_A);
++    m.ldh_imm_a(0x52);
++    m.ld_r_imm(REG_A, 0x18);
++    m.ldh_imm_a(0x53);
++    m.xor_r(REG_A);
++    m.ldh_imm_a(0x54);
++    m.ld_r_imm(REG_A, 63); // GDMA, 64 blocos de 16 bytes
++    m.ldh_imm_a(0x55);
++    m.ret();
++
++    // origem_mudou: A=1 se a origem em tiles da rolagem atual difere da
++    // base da ultima copia; A=0 se SCX/SCY finos bastam.
++    m.rotulo("origem_mudou");
++    // X: (ctrl0*32 + ROLAGEM_X/8) vs BASE_X/8
++    m.ld_a_mem(ROLAGEM_X);
++    m.srl_r(REG_A);
++    m.srl_r(REG_A);
++    m.srl_r(REG_A);
++    m.ld_r_r(REG_B, REG_A);
++    m.ld_a_mem(PPU_CTRL);
++    m.bit_r(0, REG_A);
++    m.jp_cond_rotulo(COND_Z, "origem_x_pronto");
++    m.ld_r_r(REG_A, REG_B);
++    m.add_a_imm(32);
++    m.ld_r_r(REG_B, REG_A);
++    m.rotulo("origem_x_pronto");
++    m.ld_a_mem(ROLAGEM_BASE_X);
++    m.srl_r(REG_A);
++    m.srl_r(REG_A);
++    m.srl_r(REG_A);
++    m.ld_r_r(REG_C, REG_A);
++    m.ld_a_mem(ROLAGEM_BASE_X + 1);
++    m.or_r(REG_A);
++    m.jp_cond_rotulo(COND_Z, "origem_x_compara");
++    m.ld_r_r(REG_A, REG_C);
++    m.add_a_imm(32);
++    m.ld_r_r(REG_C, REG_A);
++    m.rotulo("origem_x_compara");
++    m.ld_r_r(REG_A, REG_B);
++    m.cp_r(REG_C);
++    m.jp_cond_rotulo(COND_NZ, "origem_mudou_sim");
++    // Y: (ctrl1*30 + Yef/8) vs BASE_Y/8
++    m.ld_a_mem(ROLAGEM_Y);
++    m.cp_imm(240);
++    m.jp_cond_rotulo(COND_C, "origem_y_ok");
++    m.xor_r(REG_A);
++    m.rotulo("origem_y_ok");
++    m.srl_r(REG_A);
++    m.srl_r(REG_A);
++    m.srl_r(REG_A);
++    m.ld_r_r(REG_B, REG_A);
++    m.ld_a_mem(PPU_CTRL);
++    m.bit_r(1, REG_A);
++    m.jp_cond_rotulo(COND_Z, "origem_y_pronto");
++    m.ld_r_r(REG_A, REG_B);
++    m.add_a_imm(30);
++    m.ld_r_r(REG_B, REG_A);
++    m.rotulo("origem_y_pronto");
++    m.ld_a_mem(ROLAGEM_BASE_Y + 1);
++    m.ld_r_r(REG_D, REG_A);
++    m.ld_a_mem(ROLAGEM_BASE_Y);
++    m.srl_r(REG_A);
++    m.srl_r(REG_A);
++    m.srl_r(REG_A);
++    m.ld_r_r(REG_C, REG_A);
++    m.ld_r_r(REG_A, REG_D);
++    m.or_r(REG_A);
++    m.jp_cond_rotulo(COND_Z, "origem_y_compara");
++    m.ld_r_r(REG_A, REG_C);
++    m.add_a_imm(32);
++    m.ld_r_r(REG_C, REG_A);
++    m.rotulo("origem_y_compara");
++    m.ld_r_r(REG_A, REG_B);
++    m.cp_r(REG_C);
++    m.jp_cond_rotulo(COND_NZ, "origem_mudou_sim");
++    m.xor_r(REG_A);
++    m.ret();
++    m.rotulo("origem_mudou_sim");
++    m.ld_r_imm(REG_A, 1);
+     m.ret();
+ 
+     // Split de rolagem: escrita em $2000/$2005 durante o quadro visivel
+@@ -1156,6 +1332,18 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
+     m.rotulo("paleta_grupo");
+     m.ld_r_imm(REG_C, 4);
+     m.rotulo("paleta_cor");
++    // BG desligado no NES mostra a cor universal; no GBC mantemos o BG
++    // ligado e forcamos a paleta de fundo para o backdrop (nada de
++    // tela branca). Grupo de fundo tem TEMP2 = byte baixo de PALETA.
++    m.ld_a_mem(TEMP2);
++    m.cp_imm((PALETA & 0xff) as u8);
++    m.jp_cond_rotulo(COND_NZ, "paleta_cor_sem_backdrop");
++    m.ld_a_mem(PPU_MASCARA);
++    m.bit_r(3, REG_A);
++    m.jp_cond_rotulo(COND_NZ, "paleta_cor_sem_backdrop");
++    m.ld_a_mem(PALETA);
++    m.jp_rotulo("paleta_cor_pronta");
++    m.rotulo("paleta_cor_sem_backdrop");
+     m.ld_r_r(REG_A, REG_C);
+     m.cp_imm(4);
+     m.jp_cond_rotulo(COND_NZ, "paleta_cor_normal");
+@@ -1205,7 +1393,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
+     // (politica documentada: primeiros 40 na ordem da OAM).
+     m.rotulo("aplicar_oam");
+     m.ld_hl_imm(OAM_NES);
+-    m.ld_de_imm(0xfe00);
++    m.ld_de_imm(OAM_BUFFER_GBC);
+     m.ld_r_imm(REG_B, 40);
+     m.rotulo("oam_sprite");
+     m.ld_r_r(REG_A, REG_HL); // Y do NES
+@@ -1223,6 +1411,9 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_r_r(REG_A, REG_HL); // X
+     m.inc_hl();
+     m.add_a_imm(8);
++    m.jp_cond_rotulo(COND_NC, "oam_x_ok");
++    m.xor_r(REG_A); // X>=248: fora pela direita, nao reaparece a esquerda
++    m.rotulo("oam_x_ok");
+     m.push_af();
+     // Monta atributo GBC a partir de C.
+     m.ld_r_r(REG_A, REG_C);
+@@ -1295,6 +1486,10 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
+     m.rotulo("oam_proximo");
+     m.dec_r(REG_B);
+     m.jp_cond_rotulo(COND_NZ, "oam_sprite");
++    // DMA FF46 do buffer convertido para a OAM (nunca byte a byte em
++    // FE00 durante o desenho).
++    m.ld_r_imm(REG_A, (OAM_BUFFER_GBC >> 8) as u8);
++    m.ldh_imm_a(0x46);
+     m.ret();
+ 
+     montar_copiar_janela(m, config);
+@@ -1343,15 +1538,19 @@ fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_r_r(REG_B, REG_A);
+     m.rotulo("janela_y_pronto");
+     m.ld_r_r(REG_A, REG_B);
++    m.cp_imm(altura);
++    m.jp_cond_rotulo(COND_C, "janela_y0_ok");
++    m.sub_imm(altura);
++    m.rotulo("janela_y0_ok");
+     m.ld_mem_a(VIDEO_Y0);
+     // Banco VRAM pelo modo e banco WRAM da sombra.
+     m.ld_a_mem(VIDEO_MODO);
+     m.ldh_imm_a(0x4f);
+     m.ld_r_imm(REG_A, BANCO_WRAM_VIDEO);
+     m.ldh_imm_a(0x70);
+-    m.ld_r_imm(REG_A, 0x00);
++    m.xor_r(REG_A);
+     m.ld_mem_a(VIDEO_DESTINO);
+-    m.ld_r_imm(REG_A, 0x98);
++    m.ld_r_imm(REG_A, (JANELA_BUFFER >> 8) as u8);
+     m.ld_mem_a(VIDEO_DESTINO + 1);
+     m.xor_r(REG_A);
+     m.ld_mem_a(VIDEO_LINHA);
+@@ -1368,18 +1567,147 @@ fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
+     m.ld_mem_a(VIDEO_Y);
+     m.xor_r(REG_A);
+     m.ld_mem_a(VIDEO_COLUNA);
+-    m.rotulo("janela_coluna");
++    // Tiles copiam por trechos contiguos da sombra (rapido o bastante
++    // para a LCD nao ficar desligada tempo demais); atributos vao tile
++    // a tile com cache do par que compartilha o mesmo quadrante.
++    m.ld_a_mem(VIDEO_MODO);
++    m.or_r(REG_A);
++    m.jp_cond_rotulo(COND_NZ, "janela_coluna_atributo");
++    m.rotulo("janela_trecho");
++    m.ld_a_mem(VIDEO_COLUNA);
++    m.cp_imm(32);
++    m.jp_cond_rotulo(COND_NC, "janela_linha_pronta");
++    // X virtual da coluna atual, com wrap na largura.
++    m.ld_a_mem(VIDEO_X0);
++    m.ld_r_r(REG_B, REG_A);
++    m.ld_a_mem(VIDEO_COLUNA);
++    m.add_a_r(REG_B);
++    m.cp_imm(largura);
++    m.jp_cond_rotulo(COND_C, "janela_trecho_x_ok");
++    m.sub_imm(largura);
++    m.rotulo("janela_trecho_x_ok");
++    m.ld_mem_a(VIDEO_X);
++    // Tamanho do trecho: ate o fim da linha ou da nametable.
++    m.and_imm(0x1f);
++    m.ld_r_r(REG_B, REG_A);
++    m.ld_r_imm(REG_A, 32);
++    m.sub_r(REG_B);
++    m.ld_r_r(REG_B, REG_A); // B = tiles ate o fim da nametable
++    m.ld_a_mem(VIDEO_COLUNA);
++    m.ld_r_r(REG_C, REG_A);
++    m.ld_r_imm(REG_A, 32);
++    m.sub_r(REG_C); // A = tiles ate o fim da linha
++    m.cp_r(REG_B);
++    m.jp_cond_rotulo(COND_C, "janela_trecho_tamanho_ok");
++    m.ld_r_r(REG_A, REG_B);
++    m.rotulo("janela_trecho_tamanho_ok");
++    m.ld_mem_a(VIDEO_RESTO);
++    // Fonte: HL = $D000 + fisica*$400 + (Y%30)*32 + (X&31).
++    // janela_byte com VIDEO_MODO=0 devolve o tile, mas precisamos do
++    // endereco: recalculamos a fisica aqui.
++    match config.espelhamento {
++        Espelhamento::Horizontal => {
++            m.ld_a_mem(VIDEO_Y);
++            m.cp_imm(30);
++            m.ld_r_imm(REG_A, 0);
++            m.jp_cond_rotulo(COND_C, "janela_trecho_fisica");
++            m.ld_r_imm(REG_A, 1);
++        }
++        Espelhamento::Vertical => {
++            m.ld_a_mem(VIDEO_X);
++            m.srl_r(REG_A);
++            m.srl_r(REG_A);
++            m.srl_r(REG_A);
++            m.srl_r(REG_A);
++            m.srl_r(REG_A);
++            m.and_imm(0x01);
++        }
++        Espelhamento::QuatroTelas => {
++            m.ld_a_mem(VIDEO_Y);
++            m.cp_imm(30);
++            m.ld_r_imm(REG_B, 0);
++            m.jp_cond_rotulo(COND_C, "janela_trecho_quatro_x");
++            m.ld_r_imm(REG_B, 2);
++            m.rotulo("janela_trecho_quatro_x");
++            m.ld_a_mem(VIDEO_X);
++            m.srl_r(REG_A);
++            m.srl_r(REG_A);
++            m.srl_r(REG_A);
++            m.srl_r(REG_A);
++            m.srl_r(REG_A);
++            m.and_imm(0x01);
++            m.add_a_r(REG_B);
++        }
++    }
++    m.rotulo("janela_trecho_fisica");
++    m.add_a_r(REG_A);
++    m.add_a_r(REG_A);
++    m.add_a_imm(0xd0);
++    m.ld_r_r(REG_H, REG_A);
++    m.ld_r_imm(REG_L, 0);
++    m.ld_a_mem(VIDEO_Y);
++    m.cp_imm(30);
++    m.jp_cond_rotulo(COND_C, "janela_trecho_y_ok");
++    m.sub_imm(30);
++    m.rotulo("janela_trecho_y_ok");
++    m.ld_r_r(REG_E, REG_A);
++    m.ld_r_imm(REG_D, 0);
++    for _ in 0..5 {
++        m.sla_r(REG_E);
++        m.rl_r(REG_D);
++    }
++    m.add_hl_de();
++    m.ld_a_mem(VIDEO_X);
++    m.and_imm(0x1f);
++    m.ld_r_r(REG_E, REG_A);
++    m.ld_r_imm(REG_D, 0);
++    m.add_hl_de();
++    // Destino em DE.
++    m.ld_a_mem(VIDEO_DESTINO);
++    m.ld_r_r(REG_E, REG_A);
++    m.ld_a_mem(VIDEO_DESTINO + 1);
++    m.ld_r_r(REG_D, REG_A);
++    m.ld_a_mem(VIDEO_RESTO);
++    m.ld_r_r(REG_B, REG_A);
++    m.rotulo("janela_trecho_copia");
++    m.ld_a_hl_mais();
++    m.ld_de_a();
++    m.inc_de();
++    m.dec_r(REG_B);
++    m.jp_cond_rotulo(COND_NZ, "janela_trecho_copia");
++    m.ld_r_r(REG_A, REG_E);
++    m.ld_mem_a(VIDEO_DESTINO);
++    m.ld_r_r(REG_A, REG_D);
++    m.ld_mem_a(VIDEO_DESTINO + 1);
++    m.ld_a_mem(VIDEO_COLUNA);
++    m.ld_r_r(REG_B, REG_A);
++    m.ld_a_mem(VIDEO_RESTO);
++    m.add_a_r(REG_B);
++    m.ld_mem_a(VIDEO_COLUNA);
++    m.jp_rotulo("janela_trecho");
++    // Atributos: tile a tile, reusando o quadrante no X impar.
++    m.rotulo("janela_coluna_atributo");
+     m.ld_a_mem(VIDEO_X0);
+     m.ld_r_r(REG_B, REG_A);
+     m.ld_a_mem(VIDEO_COLUNA);
+     m.add_a_r(REG_B);
+     m.cp_imm(largura);
+-    m.jp_cond_rotulo(COND_C, "janela_x_wrap_ok");
++    m.jp_cond_rotulo(COND_C, "janela_atributo_x_ok");
+     m.sub_imm(largura);
+-    m.rotulo("janela_x_wrap_ok");
++    m.rotulo("janela_atributo_x_ok");
+     m.ld_mem_a(VIDEO_X);
++    m.bit_r(0, REG_A);
++    m.jp_cond_rotulo(COND_Z, "janela_atributo_calcula");
++    m.ld_a_mem(VIDEO_COLUNA);
++    m.or_r(REG_A);
++    m.jp_cond_rotulo(COND_NZ, "janela_atributo_cache");
++    m.rotulo("janela_atributo_calcula");
+     m.call_rotulo("janela_byte");
+-    // Escreve em [VIDEO_DESTINO] e avanca.
++    m.ld_mem_a(VIDEO_CACHE_ATRIBUTO);
++    m.jp_rotulo("janela_atributo_escreve");
++    m.rotulo("janela_atributo_cache");
++    m.ld_a_mem(VIDEO_CACHE_ATRIBUTO);
++    m.rotulo("janela_atributo_escreve");
+     m.ld_r_r(REG_B, REG_A);
+     m.ld_a_mem(VIDEO_DESTINO);
+     m.ld_r_r(REG_L, REG_A);
+@@ -1395,7 +1723,8 @@ fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
+     m.inc_r(REG_A);
+     m.ld_mem_a(VIDEO_COLUNA);
+     m.cp_imm(32);
+-    m.jp_cond_rotulo(COND_NZ, "janela_coluna");
++    m.jp_cond_rotulo(COND_NZ, "janela_coluna_atributo");
++    m.rotulo("janela_linha_pronta");
+     m.ld_a_mem(VIDEO_LINHA);
+     m.inc_r(REG_A);
+     m.ld_mem_a(VIDEO_LINHA);
+diff --git a/crates/gerar/src/traduzir.rs b/crates/gerar/src/traduzir.rs
+index f661882..f3af60a 100644
+--- a/crates/gerar/src/traduzir.rs
++++ b/crates/gerar/src/traduzir.rs
+@@ -181,9 +181,15 @@ fn definir_flag(m: &mut Montador, mascara: u8, ligar: bool) {
+ pub fn traduzir(m: &mut Montador, ctx: &Contexto, instrucao: &InstrucaoIr) {
+     let local = instrucao.local;
+     let original = instrucao.original;
+-    // Fronteira do opcode: NMI/video sao aplicados aqui.
++    // Fronteira do opcode barata: so chama a rotina se houver VBlank
++    // pendente. O caminho comum custa ld/or/jr, nao call+retorno.
++    let rotulo_sem_nmi = m.rotulo_local("sem_nmi");
++    m.ld_a_mem(NMI_PENDENTE);
++    m.or_r(REG_A);
++    m.jr_cond_rotulo(COND_Z, &rotulo_sem_nmi);
+     m.ld_hl_imm(local.endereco);
+     chamar(m, ctx, "verificar_interrupcao");
++    m.rotulo(&rotulo_sem_nmi);
+ 
+     let seguinte = proximo_endereco(instrucao);
+     let cair_para_seguinte = |m: &mut Montador| {
+diff --git a/crates/gerar/tests/integracao.rs b/crates/gerar/tests/integracao.rs
+index 053cc2d..50bb15d 100644
+--- a/crates/gerar/tests/integracao.rs
++++ b/crates/gerar/tests/integracao.rs
+@@ -132,7 +132,14 @@ fn video_paleta_nametable_e_oam() {
+     // Tile convertido: linha 0 = plano0 $FF, plano1 $00.
+     assert_eq!(simulador.ler(0x8000 + 0x24 * 16), 0xff);
+     assert_eq!(simulador.ler(0x8000 + 0x24 * 16 + 1), 0x00);
+-    // OAM convertida: Y=20+17, X=30+8, tile=5.
++    // OAM convertida: Y=20+17, X=30+8, tile=5. Leitura de OAM so e
++    // valida fora dos modos 2/3: avanca ate o VBlank, como no hardware.
++    for _ in 0..200_000 {
++        if simulador.ler(0xff44) >= 144 {
++            break;
++        }
++        simulador.passo().unwrap();
++    }
+     assert_eq!(simulador.ler(0xfe00), 37);
+     assert_eq!(simulador.ler(0xfe01), 38);
+     assert_eq!(simulador.ler(0xfe02), 5);
+@@ -376,3 +383,42 @@ fn espera_sprite0_e_sprite_escondido_nao_gera_hit() {
+         "sprite 0 escondido gerou hit falso"
+     );
+ }
++
++#[test]
++fn nrom_16k_salto_indireto_para_espelho_baixo() {
++    // Antarctic Adventure e NROM-128: PRG 16 KiB espelhada em
++    // $8000-$BFFF e $C000-$FFFF. Salto indireto para $8xxx tem que
++    // encontrar o codigo canonizado na janela alta, nao cair na
++    // armadilha do despachante.
++    let mut prg = vec![0u8; 16 * 1024];
++    // RESET $8000: JSR $8020 (descobre a rotina); LDA #$20; STA $10;
++    // LDA #$80; STA $11; JMP ($0010) -> $8020 pela janela baixa.
++    prg[0x0000..0x000f].copy_from_slice(&[
++        0x20, 0x20, 0x80, // JSR $8020
++        0xa9, 0x20, 0x85, 0x10, // LDA #$20; STA $10
++        0xa9, 0x80, 0x85, 0x11, // LDA #$80; STA $11
++        0x6c, 0x10, 0x00, // JMP ($0010)
++        0xea,
++    ]);
++    // Rotina $8020: INC $12; RTS. Chamada direta e depois via indireto:
++    // $12 tem que chegar a 2.
++    prg[0x0020..0x0024].copy_from_slice(&[0xe6, 0x12, 0x60, 0x40]);
++    let base = prg.len() - 6;
++    prg[base..base + 2].copy_from_slice(&0x8023u16.to_le_bytes()); // NMI -> RTI
++    prg[base + 2..base + 4].copy_from_slice(&0x8000u16.to_le_bytes()); // RESET
++    prg[base + 4..base + 6].copy_from_slice(&0x8023u16.to_le_bytes());
++    let mut bytes = Vec::new();
++    bytes.extend_from_slice(b"NES\x1a");
++    bytes.push(1); // PRG 16 KiB
++    bytes.push(1); // CHR 8 KiB
++    bytes.push(0x01); // espelhamento vertical
++    bytes.extend_from_slice(&[0; 9]);
++    bytes.extend_from_slice(&prg);
++    bytes.extend_from_slice(&vec![0u8; 8 * 1024]);
++    let simulador = gerar_e_simular(&bytes, 600_000);
++    assert_eq!(
++        simulador.ler(0xc012),
++        2,
++        "salto indireto para o espelho baixo nao executou a rotina"
++    );
++}
+diff --git a/crates/sm83/src/lib.rs b/crates/sm83/src/lib.rs
+index 940513c..48eec06 100644
+--- a/crates/sm83/src/lib.rs
++++ b/crates/sm83/src/lib.rs
+@@ -2,7 +2,7 @@
+ //!
+ //! Finalidade: verificacao do codigo gerado pelo backend do nes2gbc
+ //! (secao 9 do documento de arquitetura). Nao e um emulador de GBC
+-//! completo: nao desenha pixels, nao toca som e nao transfere HDMA.
++//! completo: nao desenha pixels nem toca som.
+ //! O que ele garante e o que a verificacao opcode a opcode precisa:
+ //! todos os opcodes oficiais (incluindo o prefixo CB) com flags e
+ //! ciclos exatos, mapa de memoria MBC5/GBC, registradores de IO com o
+@@ -13,14 +13,19 @@
+ //! Limites documentados:
+ //! - Timer (FF05-FF07) e serial (FF01/FF02) sao apenas guardados; nao
+ //!   geram interrupcao de timer nem transferencia serial.
+-//! - HDMA (FF51-FF55) e guardado sem transferir.
++//! - HDMA (FF51-FF55): modo HBlank transfere 16 bytes por HBlank ao
++//!   longo do tempo; GDMA transfere na hora consumindo ciclos. FF55
++//!   reflete os blocos restantes (0xFF quando inativo).
+ //! - STAT: o modo (bits 0-1) e derivado de LY e da posicao na linha de
+ //!   forma aproximada (80/172/204 ciclos), sem os atrasos finos de PPU.
+ //! - HALT com interrupcao pendente e IME=0 acorda sem reproduzir o
+ //!   "HALT bug" (o byte seguinte nao e executado duas vezes).
+ //! - STOP sem KEY1 preparado se comporta como HALT.
+-//! - RAM externa esta sempre habilitada (sem o registrador de enable
+-//!   do MBC5), para a verificacao poder ler/escrever direto.
++//! - VRAM bloqueada no modo 3, OAM nos modos 2/3 e paletas BCPD/OCPD
++//!   no modo 3 (LCD ligada): leitura devolve 0xFF, escrita e ignorada,
++//!   como no hardware. LCD desligada libera tudo.
++//! - RAM externa MBC5 de 32 KiB (4 bancos de 8 KiB via 4000-5FFF), so
++//!   acessivel apos enable 0x0A em 0000-1FFF; sem enable le 0xFF.
+ //! - Em velocidade dupla, LY avanca com metade dos ciclos de CPU.
+ 
+ pub const FLAG_Z: u8 = 0x80;
+@@ -51,6 +56,11 @@ pub struct Simulador {
+     banco_vram: usize,
+     ram_externa: Vec<u8>,
+     banco_ram_externa: usize,
++    ram_externa_habilitada: bool,
++    hdma_ativo: bool,
++    hdma_origem: u16,
++    hdma_destino: u16,
++    hdma_blocos_restantes: u16,
+     wram: [u8; 32768],
+     banco_wram: usize,
+     oam: [u8; 160],
+@@ -122,8 +132,13 @@ impl Simulador {
+             banco_rom: 1,
+             vram: [[0; 8192]; 2],
+             banco_vram: 0,
+-            ram_externa: vec![0; 16 * 8192],
++            ram_externa: vec![0; 4 * 8192],
+             banco_ram_externa: 0,
++            ram_externa_habilitada: false,
++            hdma_ativo: false,
++            hdma_origem: 0,
++            hdma_destino: 0x8000,
++            hdma_blocos_restantes: 0,
+             wram: [0; 32768],
+             banco_wram: 1,
+             oam: [0; 160],
+@@ -169,6 +184,22 @@ impl Simulador {
+         self.rom.get(deslocamento).copied().unwrap_or(0xff)
+     }
+ 
++    /// Modo atual da PPU (0=HBlank, 1=VBlank, 2=OAM, 3=desenho).
++    /// LCD desligada conta como modo 0 e libera VRAM/OAM/paletas.
++    fn modo_ppu(&self) -> u8 {
++        if self.lcdc & 0x80 == 0 {
++            0
++        } else if self.ly >= PRIMEIRA_LINHA_VBLANK {
++            1
++        } else if self.ciclos_na_linha < 80 {
++            2
++        } else if self.ciclos_na_linha < 252 {
++            3
++        } else {
++            0
++        }
++    }
++
+     pub fn ler(&self, endereco: u16) -> u8 {
+         match endereco {
+             0x0000..=0x3fff => self.byte_rom(0, endereco),
+@@ -176,15 +207,32 @@ impl Simulador {
+                 let banco = if self.banco_rom == 0 { 1 } else { self.banco_rom };
+                 self.byte_rom(banco as usize, endereco)
+             }
+-            0x8000..=0x9fff => self.vram[self.banco_vram][(endereco - 0x8000) as usize],
++            0x8000..=0x9fff => {
++                if self.modo_ppu() == 3 {
++                    0xff
++                } else {
++                    self.vram[self.banco_vram][(endereco - 0x8000) as usize]
++                }
++            }
+             0xa000..=0xbfff => {
+-                self.ram_externa[self.banco_ram_externa * 8192 + (endereco - 0xa000) as usize]
++                if !self.ram_externa_habilitada {
++                    0xff
++                } else {
++                    self.ram_externa
++                        [self.banco_ram_externa * 8192 + (endereco - 0xa000) as usize]
++                }
+             }
+             0xc000..=0xcfff => self.wram[(endereco - 0xc000) as usize],
+             0xd000..=0xdfff => self.wram[self.banco_wram * 4096 + (endereco - 0xd000) as usize],
+             // Espelho de C000-DDFF.
+             0xe000..=0xfdff => self.ler(endereco - 0x2000),
+-            0xfe00..=0xfe9f => self.oam[(endereco - 0xfe00) as usize],
++            0xfe00..=0xfe9f => {
++                if matches!(self.modo_ppu(), 2 | 3) {
++                    0xff
++                } else {
++                    self.oam[(endereco - 0xfe00) as usize]
++                }
++            }
+             0xfea0..=0xfeff => 0xff,
+             0xff00..=0xff7f => self.ler_io(endereco),
+             0xff80..=0xfffe => self.hram[(endereco - 0xff80) as usize],
+@@ -194,9 +242,11 @@ impl Simulador {
+ 
+     pub fn escrever(&mut self, endereco: u16, valor: u8) {
+         match endereco {
+-            // MBC5: registradores de banco. 0000-1FFF seria o enable da
+-            // RAM externa, ignorado de proposito (sempre habilitada).
+-            0x0000..=0x1fff => {}
++            // MBC5: 0000-1FFF e o enable da RAM externa (0x0A no
++            // nibble baixo liga; qualquer outro valor desliga).
++            0x0000..=0x1fff => {
++                self.ram_externa_habilitada = valor & 0x0f == 0x0a;
++            }
+             0x2000..=0x2fff => {
+                 self.banco_rom = (self.banco_rom & 0x100) | valor as u16;
+             }
+@@ -204,22 +254,31 @@ impl Simulador {
+                 self.banco_rom = (self.banco_rom & 0x0ff) | ((valor as u16 & 1) << 8);
+             }
+             0x4000..=0x5fff => {
+-                self.banco_ram_externa = (valor & 0x0f) as usize;
++                // RAM de 32 KiB: 4 bancos de 8 KiB.
++                self.banco_ram_externa = (valor & 0x03) as usize;
+             }
+             0x6000..=0x7fff => {}
+             0x8000..=0x9fff => {
+-                self.vram[self.banco_vram][(endereco - 0x8000) as usize] = valor;
++                if self.modo_ppu() != 3 {
++                    self.vram[self.banco_vram][(endereco - 0x8000) as usize] = valor;
++                }
+             }
+             0xa000..=0xbfff => {
+-                self.ram_externa[self.banco_ram_externa * 8192 + (endereco - 0xa000) as usize] =
+-                    valor;
++                if self.ram_externa_habilitada {
++                    self.ram_externa
++                        [self.banco_ram_externa * 8192 + (endereco - 0xa000) as usize] = valor;
++                }
+             }
+             0xc000..=0xcfff => self.wram[(endereco - 0xc000) as usize] = valor,
+             0xd000..=0xdfff => {
+                 self.wram[self.banco_wram * 4096 + (endereco - 0xd000) as usize] = valor;
+             }
+             0xe000..=0xfdff => self.escrever(endereco - 0x2000, valor),
+-            0xfe00..=0xfe9f => self.oam[(endereco - 0xfe00) as usize] = valor,
++            0xfe00..=0xfe9f => {
++                if !matches!(self.modo_ppu(), 2 | 3) {
++                    self.oam[(endereco - 0xfe00) as usize] = valor;
++                }
++            }
+             0xfea0..=0xfeff => {}
+             0xff00..=0xff7f => self.escrever_io(endereco, valor),
+             0xff80..=0xfffe => self.hram[(endereco - 0xff80) as usize] = valor,
+@@ -247,17 +306,7 @@ impl Simulador {
+             0xff0f => 0xe0 | (self.if_reg & 0x1f),
+             0xff40 => self.lcdc,
+             0xff41 => {
+-                let modo = if self.lcdc & 0x80 == 0 {
+-                    0
+-                } else if self.ly >= PRIMEIRA_LINHA_VBLANK {
+-                    1
+-                } else if self.ciclos_na_linha < 80 {
+-                    2
+-                } else if self.ciclos_na_linha < 252 {
+-                    3
+-                } else {
+-                    0
+-                };
++                let modo = self.modo_ppu();
+                 let coincidencia = if self.ly == self.lyc { 0x04 } else { 0 };
+                 0x80 | self.stat_escrito | coincidencia | modo
+             }
+@@ -275,9 +324,28 @@ impl Simulador {
+             }
+             0xff4f => 0xfe | self.banco_vram as u8,
+             0xff68 => self.bcps,
+-            0xff69 => self.paleta_fundo[(self.bcps & 0x3f) as usize],
++            0xff69 => {
++                if self.modo_ppu() == 3 {
++                    0xff
++                } else {
++                    self.paleta_fundo[(self.bcps & 0x3f) as usize]
++                }
++            }
+             0xff6a => self.ocps,
+-            0xff6b => self.paleta_objeto[(self.ocps & 0x3f) as usize],
++            0xff6b => {
++                if self.modo_ppu() == 3 {
++                    0xff
++                } else {
++                    self.paleta_objeto[(self.ocps & 0x3f) as usize]
++                }
++            }
++            0xff55 => {
++                if self.hdma_ativo {
++                    ((self.hdma_blocos_restantes - 1) & 0x7f) as u8
++                } else {
++                    0xff
++                }
++            }
+             0xff70 => 0xf8 | self.banco_wram as u8,
+             _ => self.io[(endereco - 0xff00) as usize],
+         }
+@@ -316,26 +384,56 @@ impl Simulador {
+             }
+             0xff4d => self.key1_preparado = valor & 0x01 != 0,
+             0xff4f => self.banco_vram = (valor & 0x01) as usize,
++            0xff55 => {
++                if self.hdma_ativo && valor & 0x80 == 0 {
++                    // Escrita com bit7=0 durante HDMA HBlank cancela.
++                    self.hdma_ativo = false;
++                    self.hdma_blocos_restantes = 0;
++                } else {
++                    self.hdma_origem =
++                        ((self.io[0x51] as u16) << 8) | (self.io[0x52] & 0xf0) as u16;
++                    self.hdma_destino = 0x8000
++                        | (((self.io[0x53] & 0x1f) as u16) << 8)
++                        | (self.io[0x54] & 0xf0) as u16;
++                    self.hdma_blocos_restantes = (valor & 0x7f) as u16 + 1;
++                    if valor & 0x80 != 0 {
++                        // Modo HBlank: um bloco de 16 bytes por HBlank,
++                        // transferido em avancar_tempo.
++                        self.hdma_ativo = true;
++                    } else {
++                        // GDMA: transfere tudo na hora, mas a CPU fica
++                        // parada: 8 ciclos por bloco.
++                        let blocos = self.hdma_blocos_restantes;
++                        for _ in 0..blocos {
++                            self.transferir_bloco_hdma();
++                        }
++                        self.avancar_tempo(blocos as u32 * 8);
++                    }
++                }
++            }
+             0xff68 => self.bcps = valor,
+             0xff69 => {
+-                self.paleta_fundo[(self.bcps & 0x3f) as usize] = valor;
+-                if self.bcps & 0x80 != 0 {
+-                    self.bcps = 0x80 | ((self.bcps.wrapping_add(1)) & 0x3f);
++                if self.modo_ppu() != 3 {
++                    self.paleta_fundo[(self.bcps & 0x3f) as usize] = valor;
++                    if self.bcps & 0x80 != 0 {
++                        self.bcps = 0x80 | ((self.bcps.wrapping_add(1)) & 0x3f);
++                    }
+                 }
+             }
+             0xff6a => self.ocps = valor,
+             0xff6b => {
+-                self.paleta_objeto[(self.ocps & 0x3f) as usize] = valor;
+-                if self.ocps & 0x80 != 0 {
+-                    self.ocps = 0x80 | ((self.ocps.wrapping_add(1)) & 0x3f);
++                if self.modo_ppu() != 3 {
++                    self.paleta_objeto[(self.ocps & 0x3f) as usize] = valor;
++                    if self.ocps & 0x80 != 0 {
++                        self.ocps = 0x80 | ((self.ocps.wrapping_add(1)) & 0x3f);
++                    }
+                 }
+             }
+             0xff70 => {
+                 let banco = (valor & 0x07) as usize;
+                 self.banco_wram = if banco == 0 { 1 } else { banco };
+             }
+-            // Inclui serial, timer, audio, SCY/SCX, BGP/OBP, WY/WX e
+-            // HDMA (FF51-FF55): guardados sem efeito colateral.
++            // Inclui serial, timer, audio, SCY/SCX, BGP/OBP e WY/WX.
+             _ => self.io[(endereco - 0xff00) as usize] = valor,
+         }
+     }
+@@ -350,6 +448,23 @@ impl Simulador {
+         self.ie & self.if_reg & 0x1f
+     }
+ 
++    /// Transfere um bloco de 16 bytes do HDMA para a VRAM (banco atual).
++    fn transferir_bloco_hdma(&mut self) {
++        for i in 0..16u16 {
++            let byte = self.ler(self.hdma_origem.wrapping_add(i));
++            let alvo = self.hdma_destino.wrapping_add(i);
++            if (0x8000..0xa000).contains(&alvo) {
++                self.vram[self.banco_vram][(alvo - 0x8000) as usize] = byte;
++            }
++        }
++        self.hdma_origem = self.hdma_origem.wrapping_add(16);
++        self.hdma_destino = 0x8000 | (self.hdma_destino.wrapping_add(16) & 0x1fff);
++        self.hdma_blocos_restantes = self.hdma_blocos_restantes.saturating_sub(1);
++        if self.hdma_blocos_restantes == 0 {
++            self.hdma_ativo = false;
++        }
++    }
++
+     fn avancar_tempo(&mut self, ciclos: u32) {
+         self.ciclos += ciclos as u64;
+         self.divisor = self.divisor.wrapping_add(ciclos as u16);
+@@ -364,14 +479,34 @@ impl Simulador {
+         } else {
+             ciclos
+         };
+-        self.ciclos_na_linha += ciclos_ppu;
+-        while self.ciclos_na_linha >= CICLOS_POR_LINHA {
+-            self.ciclos_na_linha -= CICLOS_POR_LINHA;
+-            self.ly = (self.ly + 1) % LINHAS_POR_QUADRO;
+-            if self.ly == PRIMEIRA_LINHA_VBLANK {
+-                self.if_reg |= 0x01;
+-            }
+-            self.verificar_coincidencia_lyc();
++        // Avanca por trechos ate as fronteiras de modo (80/252/456)
++        // para o HDMA HBlank disparar ao entrar no modo 0.
++        let mut restante = ciclos_ppu;
++        while restante > 0 {
++            let fronteira = if self.ciclos_na_linha < 80 {
++                80
++            } else if self.ciclos_na_linha < 252 {
++                252
++            } else {
++                CICLOS_POR_LINHA
++            };
++            let trecho = restante.min(fronteira - self.ciclos_na_linha);
++            self.ciclos_na_linha += trecho;
++            restante -= trecho;
++            if self.ciclos_na_linha == 252
++                && self.ly < PRIMEIRA_LINHA_VBLANK
++                && self.hdma_ativo
++            {
++                self.transferir_bloco_hdma();
++            }
++            if self.ciclos_na_linha >= CICLOS_POR_LINHA {
++                self.ciclos_na_linha -= CICLOS_POR_LINHA;
++                self.ly = (self.ly + 1) % LINHAS_POR_QUADRO;
++                if self.ly == PRIMEIRA_LINHA_VBLANK {
++                    self.if_reg |= 0x01;
++                }
++                self.verificar_coincidencia_lyc();
++            }
+         }
+     }
+ 
+@@ -1299,6 +1434,7 @@ mod testes {
+         // Espelho E000-FDFF de C000-DDFF e RAM externa com banco.
+         sim.escrever(0xc123, 0x5a);
+         assert_eq!(sim.ler(0xe123), 0x5a);
++        sim.escrever(0x0000, 0x0a); // enable da RAM externa
+         sim.escrever(0x4000, 0x01);
+         sim.escrever(0xa000, 0x66);
+         sim.escrever(0x4000, 0x00);
+@@ -1407,4 +1543,139 @@ mod testes {
+         sim.executar_passos(1).unwrap();
+         assert_eq!(sim.a, 0x42);
+     }
++
++    #[test]
++    fn vram_e_paletas_bloqueadas_no_modo_3() {
++        let mut sim = simulador_com(&[0x00]);
++        // LY=0, ciclos 0: modo 2, VRAM acessivel.
++        sim.escrever(0x8000, 0x42);
++        sim.escrever(0xff68, 0x80);
++        sim.escrever(0xff69, 0x1f);
++        // Entra no modo 3 (80..252 ciclos da linha).
++        sim.avancar_tempo(100);
++        assert_eq!(sim.ler(0xff41) & 0x03, 3);
++        assert_eq!(sim.ler(0x8000), 0xff);
++        sim.escrever(0x8000, 0x99); // ignorada
++        sim.escrever(0xff68, 0x00);
++        assert_eq!(sim.ler(0xff69), 0xff);
++        sim.escrever(0xff69, 0x77); // ignorada, sem auto-incremento
++        // VBlank libera: valores originais intactos.
++        sim.avancar_tempo(144 * 456);
++        assert_eq!(sim.ler(0x8000), 0x42);
++        sim.escrever(0xff68, 0x00);
++        assert_eq!(sim.ler(0xff69), 0x1f);
++        // LCD desligada libera mesmo no inicio da linha.
++        sim.escrever(0xff40, 0x00);
++        sim.escrever(0x8000, 0x55);
++        assert_eq!(sim.ler(0x8000), 0x55);
++    }
++
++    #[test]
++    fn oam_bloqueada_nos_modos_2_e_3() {
++        let mut sim = simulador_com(&[0x00]);
++        // Modo 2 logo no inicio: escrita ignorada, leitura 0xFF.
++        assert_eq!(sim.ler(0xff41) & 0x03, 2);
++        sim.escrever(0xfe00, 0x42);
++        assert_eq!(sim.ler(0xfe00), 0xff);
++        // HBlank (modo 0) libera.
++        sim.avancar_tempo(300);
++        assert_eq!(sim.ler(0xff41) & 0x03, 0);
++        sim.escrever(0xfe00, 0x42);
++        assert_eq!(sim.ler(0xfe00), 0x42);
++        // Modo 3 da linha seguinte bloqueia de novo.
++        sim.avancar_tempo(456 - 300 + 100);
++        assert_eq!(sim.ler(0xff41) & 0x03, 3);
++        assert_eq!(sim.ler(0xfe00), 0xff);
++        sim.escrever(0xfe00, 0x99);
++        sim.avancar_tempo(144 * 456);
++        assert_eq!(sim.ler(0xfe00), 0x42);
++    }
++
++    #[test]
++    fn hdma_hblank_transfere_um_bloco_por_hblank() {
++        let mut sim = simulador_com(&[0x00]);
++        for i in 0..32u16 {
++            sim.escrever(0xc000 + i, i as u8);
++        }
++        sim.escrever(0xff51, 0xc0);
++        sim.escrever(0xff52, 0x00);
++        sim.escrever(0xff53, 0x18); // destino 0x9800
++        sim.escrever(0xff54, 0x00);
++        sim.escrever(0xff55, 0x81); // HBlank, 2 blocos
++        assert_eq!(sim.ler(0xff55), 1); // 2-1 blocos restantes
++        // Nada transferido ainda.
++        sim.escrever(0xff40, 0x00);
++        assert_eq!(sim.ler(0x9800), 0x00);
++        sim.escrever(0xff40, 0x91);
++        // Um HBlank: primeiro bloco chega, segundo nao.
++        sim.avancar_tempo(456);
++        assert_eq!(sim.ler(0xff55), 0);
++        sim.avancar_tempo(456);
++        assert_eq!(sim.ler(0xff55), 0xff); // terminou
++        sim.avancar_tempo(144 * 456);
++        for i in 0..32u16 {
++            assert_eq!(sim.ler(0x9800 + i), i as u8);
++        }
++    }
++
++    #[test]
++    fn hdma_hblank_pode_ser_cancelado() {
++        let mut sim = simulador_com(&[0x00]);
++        sim.escrever(0xff51, 0xc0);
++        sim.escrever(0xff52, 0x00);
++        sim.escrever(0xff53, 0x18);
++        sim.escrever(0xff54, 0x00);
++        sim.escrever(0xff55, 0x87); // HBlank, 8 blocos
++        assert_eq!(sim.ler(0xff55), 7);
++        sim.escrever(0xff55, 0x00); // bit7=0 cancela
++        assert_eq!(sim.ler(0xff55), 0xff);
++        sim.avancar_tempo(10 * 456);
++        assert_eq!(sim.ler(0xff55), 0xff);
++    }
++
++    #[test]
++    fn gdma_transfere_na_hora_consumindo_ciclos() {
++        let mut sim = simulador_com(&[0x00]);
++        for i in 0..48u16 {
++            sim.escrever(0xc000 + i, 0xa0 + i as u8);
++        }
++        sim.escrever(0xff51, 0xc0);
++        sim.escrever(0xff52, 0x00);
++        sim.escrever(0xff53, 0x18);
++        sim.escrever(0xff54, 0x00);
++        let antes = sim.ciclos;
++        sim.escrever(0xff55, 0x02); // GDMA, 3 blocos
++        assert_eq!(sim.ciclos - antes, 24); // 8 ciclos por bloco
++        assert_eq!(sim.ler(0xff55), 0xff);
++        sim.avancar_tempo(144 * 456);
++        for i in 0..48u16 {
++            assert_eq!(sim.ler(0x9800 + i), 0xa0 + i as u8);
++        }
++    }
++
++    #[test]
++    fn ram_externa_so_com_enable_e_bancos() {
++        let mut sim = simulador_com(&[0x00]);
++        // Sem enable: leitura 0xFF, escrita ignorada.
++        assert_eq!(sim.ler(0xa000), 0xff);
++        sim.escrever(0xa000, 0x42);
++        sim.escrever(0x0000, 0x0a);
++        assert_eq!(sim.ler(0xa000), 0x00);
++        sim.escrever(0xa000, 0x42);
++        assert_eq!(sim.ler(0xa000), 0x42);
++        // Bancos 0..3 distintos; valor maior gira nos 2 bits baixos.
++        sim.escrever(0x4000, 0x03);
++        assert_eq!(sim.ler(0xa000), 0x00);
++        sim.escrever(0xa000, 0x33);
++        sim.escrever(0x4000, 0x04); // vira banco 0
++        assert_eq!(sim.ler(0xa000), 0x42);
++        sim.escrever(0x4000, 0xff); // vira banco 3
++        assert_eq!(sim.ler(0xa000), 0x33);
++        // Desligar o enable esconde a RAM de novo.
++        sim.escrever(0x0000, 0x00);
++        assert_eq!(sim.ler(0xa000), 0xff);
++        sim.escrever(0xa000, 0x99);
++        sim.escrever(0x1fff, 0x1a); // nibble baixo 0x0A tambem liga
++        assert_eq!(sim.ler(0xa000), 0x33);
++    }
+ }
+diff --git a/ferramentas/compilar-tudo.ps1 b/ferramentas/compilar-tudo.ps1
+index 7f1aa29..34dd9bc 100644
+--- a/ferramentas/compilar-tudo.ps1
++++ b/ferramentas/compilar-tudo.ps1
+@@ -1,18 +1,24 @@
+ # Compila o nucleo Rust e a GUI Qt 6 no Windows, deixando os dois juntos
+-# em dist\. Qualquer falha para o script na hora (nada de publicar
+-# executavel velho achando que deu certo).
++# em dist\. Qualquer falha para o script na hora: nada de publicar
++# executavel velho ou misturado achando que deu certo.
+ #
+ # Uso, na pasta do projeto:
+-#   powershell -ExecutionPolicy Bypass -File .\ferramentas\compilar-tudo.ps1 -QtPrefixo C:\Qt\6.8.0\msvc2022_64
++#   powershell -ExecutionPolicy Bypass -File .\ferramentas\compilar-tudo.ps1
++#   powershell -ExecutionPolicy Bypass -File .\ferramentas\compilar-tudo.ps1 -QtPrefixo C:\Qt\6.12.1\mingw_64
+ #
+-# Requisitos: Rust (rustup, toolchain MSVC), CMake, Visual Studio com
+-# ferramentas C++ e Qt 6 para MSVC (o caminho vai em -QtPrefixo).
++# -QtPrefixo e opcional: sem ele, o script procura o Qt mais novo em
++# C:\Qt, D:\Qt e %USERPROFILE%\Qt, preferindo msvc2022_64 exato e
++# aceitando mingw_64 (a GUI e so a casca; o nucleo Rust continua MSVC).
++# Requisitos: Rust com host MSVC (rustup), Qt 6 (MSVC ou MinGW) e, para
++# a variante MSVC, Visual Studio com ferramentas C++. CMake e Ninja sao
++# procurados no Qt (Tools) e no Visual Studio antes do PATH.
+ param(
+     [string]$QtPrefixo = ""
+ )
+ 
+ $ErrorActionPreference = "Stop"
+ Set-Location (Join-Path $PSScriptRoot "..")
++$raizProjeto = (Get-Location).Path
+ 
+ function Executar {
+     param([string]$Descricao, [scriptblock]$Comando)
+@@ -23,6 +29,7 @@ function Executar {
+     }
+ }
+ 
++# --- Rust: precisa ser host MSVC, nao GNU/MinGW ---
+ $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+ if (-not (Test-Path $cargo)) {
+     $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+@@ -30,22 +37,42 @@ if (-not (Test-Path $cargo)) {
+ if (-not $cargo) {
+     throw "cargo nao encontrado. Instale o Rust pelo rustup (toolchain MSVC) e reabra o PowerShell."
+ }
+-# Qt: se -QtPrefixo nao foi dado ou nao confere, procura a instalacao
+-# mais nova em C:\Qt\<versao>\msvc*_64.
++$rustc = Join-Path (Split-Path $cargo) "rustc.exe"
++if (-not (Test-Path $rustc)) {
++    $rustc = (Get-Command rustc -ErrorAction SilentlyContinue).Source
++}
++if (-not $rustc) {
++    throw "rustc nao encontrado ao lado do cargo. Reinstale o Rust pelo rustup."
++}
++$infoRustc = & $rustc -vV
++$linhaHost = $infoRustc | Where-Object { $_ -like "host:*" } | Select-Object -First 1
++if (-not $linhaHost -or $linhaHost -notmatch "msvc") {
++    throw "rustc com host nao-MSVC ($linhaHost). O nucleo precisa do host MSVC: rustup default stable-x86_64-pc-windows-msvc"
++}
++Write-Host "rustc: $linhaHost"
++
++# --- Qt: deteccao por versao numerica, msvc2022_64 exato primeiro ---
+ function QtValido([string]$Prefixo) {
+     return $Prefixo -and (Test-Path (Join-Path $Prefixo "lib\cmake\Qt6\Qt6Config.cmake"))
+ }
++function VersaoDoQt([string]$Caminho) {
++    $parte = Split-Path (Split-Path $Caminho -Parent) -Leaf
++    $versao = $null
++    if ([version]::TryParse($parte, [ref]$versao)) { return $versao }
++    return [version]"0.0"
++}
+ if (-not (QtValido $QtPrefixo)) {
+-    # Prefere MSVC; aceita MinGW (a GUI e so a casca, o nucleo Rust
+-    # continua compilado com MSVC e os dois so conversam por processo).
+-    $encontrados = @(Get-ChildItem "C:\Qt\*\msvc*_64" -Directory -ErrorAction SilentlyContinue |
+-        Where-Object { QtValido $_.FullName } |
+-        Sort-Object FullName -Descending)
+-    if (-not $encontrados) {
+-        $encontrados = @(Get-ChildItem "C:\Qt\*\mingw_64" -Directory -ErrorAction SilentlyContinue |
+-            Where-Object { QtValido $_.FullName } |
+-            Sort-Object FullName -Descending)
++    $raizesQt = @("C:\Qt", "D:\Qt", (Join-Path $env:USERPROFILE "Qt"))
++    $padroes = @("msvc2022_64", "mingw_64")
++    $encontrados = @()
++    foreach ($padrao in $padroes) {
++        foreach ($raiz in $raizesQt) {
++            $encontrados += @(Get-ChildItem (Join-Path $raiz "*\$padrao") -Directory -ErrorAction SilentlyContinue |
++                Where-Object { QtValido $_.FullName })
++        }
++        if ($encontrados) { break }
+     }
++    $encontrados = @($encontrados | Sort-Object { VersaoDoQt $_.FullName } -Descending)
+     if ($encontrados) {
+         if ($QtPrefixo) {
+             Write-Warning "Qt 6 nao encontrado em $QtPrefixo; usando $($encontrados[0].FullName)"
+@@ -54,86 +81,139 @@ if (-not (QtValido $QtPrefixo)) {
+     }
+ }
+ if (-not (QtValido $QtPrefixo)) {
+-    throw "Qt 6 nao encontrado (procurei em C:\Qt\*\msvc*_64 e C:\Qt\*\mingw_64). Instale pelo instalador do Qt, ou passe -QtPrefixo com o caminho certo."
++    throw "Qt 6 nao encontrado (procurei msvc2022_64 e mingw_64 em C:\Qt, D:\Qt e %USERPROFILE%\Qt). Instale pelo instalador do Qt ou passe -QtPrefixo com o caminho certo."
+ }
+-Write-Host "Qt: $QtPrefixo"
++$ehMingw = (Split-Path $QtPrefixo -Leaf) -like "mingw*"
++$variante = if ($ehMingw) { "mingw" } else { "msvc" }
++Write-Host "Qt: $QtPrefixo (variante $variante)"
+ 
+-# O cmake nem sempre esta no PATH: o instalador do Qt traz um em
+-# C:\Qt\Tools\CMake_64 e o Visual Studio traz outro dentro da instalacao.
+-# Procuramos nos lugares conhecidos antes de desistir.
+-$cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
+-if (-not $cmake) {
+-    $candidatos = @(
+-        (Join-Path $QtPrefixo "..\..\Tools\CMake_64\bin\cmake.exe"),
+-        "C:\Program Files\CMake\bin\cmake.exe"
+-    )
+-    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+-    if (Test-Path $vswhere) {
+-        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
+-        if ($vs) {
+-            $candidatos += Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+-        }
+-    }
+-    foreach ($candidato in $candidatos) {
+-        if (Test-Path $candidato) {
+-            $cmake = (Resolve-Path $candidato).Path
+-            break
+-        }
++# --- CMake: Qt/Visual Studio antes de um cmake velho do PATH ---
++$candidatosCmake = @(
++    (Join-Path $QtPrefixo "..\..\Tools\CMake_64\bin\cmake.exe"),
++    "C:\Program Files\CMake\bin\cmake.exe"
++)
++$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
++if (Test-Path $vswhere) {
++    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
++    if ($vs) {
++        $candidatosCmake += Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+     }
+ }
++$cmake = $null
++foreach ($candidato in $candidatosCmake) {
++    if (Test-Path $candidato) { $cmake = (Resolve-Path $candidato).Path; break }
++}
++if (-not $cmake) {
++    $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
++}
+ if (-not $cmake) {
+-    throw "cmake nao encontrado no PATH, no Qt (Tools\CMake_64) nem no Visual Studio. Instale o CMake (cmake.org) ou, no instalador do Qt, marque Qt > Tools > CMake; depois rode de novo."
++    throw "cmake nao encontrado no Qt (Tools\CMake_64), no Visual Studio nem no PATH. Instale o CMake ou, no instalador do Qt, marque Qt > Tools > CMake."
+ }
+ Write-Host "cmake: $cmake"
+-# O Ninja do Qt, se existir, ajuda o cmake a achar um gerador.
++& $cmake --version | Select-Object -First 1 | Write-Host
++
++# Ninja do Qt no PATH (obrigatorio na variante MinGW).
+ $ninjaDir = Join-Path $QtPrefixo "..\..\Tools\Ninja"
+-if (Test-Path (Join-Path $ninjaDir "ninja.exe")) {
++$ninjaExe = Join-Path $ninjaDir "ninja.exe"
++if (Test-Path $ninjaExe) {
+     $env:PATH = "$((Resolve-Path $ninjaDir).Path);$env:PATH"
+ }
+-
++if ($ehMingw -and -not (Get-Command ninja -ErrorAction SilentlyContinue)) {
++    throw "ninja nao encontrado (esperado em C:\Qt\Tools\Ninja ou no PATH). No instalador do Qt, marque Tools > Ninja."
++}
+ 
+ Executar "Testando o nucleo Rust" { & $cargo test --offline }
+ Executar "Compilando o nucleo Rust" { & $cargo build --release --offline }
+-$ehMingw = (Split-Path $QtPrefixo -Leaf) -like "mingw*"
++
++# Build da GUI separado por variante: cache de MinGW nunca mistura com
++# MSVC, nem Qt velho com Qt novo.
++$buildGui = "build-gui-$variante"
++$cacheCmake = Join-Path $buildGui "CMakeCache.txt"
++if (Test-Path $cacheCmake) {
++    $cache = Get-Content $cacheCmake -Raw
++    $qtNoCache = [regex]::Escape(($QtPrefixo -replace "\\", "/"))
++    if ($cache -notmatch $qtNoCache) {
++        Write-Warning "Cache de $buildGui era de outro Qt; apagando para reconfigurar limpo."
++        Remove-Item -Recurse -Force $buildGui
++    }
++}
++
++$mingwBin = $null
+ if ($ehMingw) {
+-    # Compilador MinGW que vem com o Qt, em Tools\mingw*_64\bin.
+     $mingwBin = Get-ChildItem (Join-Path $QtPrefixo "..\..\Tools\mingw*_64\bin") -Directory -ErrorAction SilentlyContinue |
+         Sort-Object FullName -Descending | Select-Object -First 1
+     if (-not $mingwBin) {
+-        throw "Qt MinGW encontrado, mas o compilador em C:\Qt\Tools\mingw*_64 nao. No instalador do Qt, marque Tools > MinGW."
++        throw "Qt MinGW encontrado, mas o compilador em Tools\mingw*_64 nao. No instalador do Qt, marque Tools > MinGW."
+     }
+     $env:PATH = "$($mingwBin.FullName);$env:PATH"
+     Write-Host "MinGW: $($mingwBin.FullName)"
++    & (Join-Path $mingwBin.FullName "g++.exe") --version | Select-Object -First 1 | Write-Host
+     Executar "Configurando a GUI Qt 6 (MinGW + Ninja)" {
+-        & $cmake -S interface-qt -B build-gui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QtPrefixo"
++        & $cmake -S interface-qt -B $buildGui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QtPrefixo"
+     }
+-    Executar "Compilando a GUI Qt 6" {
+-        & $cmake --build build-gui
+-    }
+-    $guiGerada = "build-gui\nes2gbc-gui.exe"
++    Executar "Compilando a GUI Qt 6" { & $cmake --build $buildGui }
++    $guiGerada = "$buildGui\nes2gbc-gui.exe"
+ } else {
+-    Executar "Configurando a GUI Qt 6" {
+-        & $cmake -S interface-qt -B build-gui -DCMAKE_PREFIX_PATH="$QtPrefixo"
+-    }
+-    Executar "Compilando a GUI Qt 6" {
+-        & $cmake --build build-gui --config Release
++    Executar "Configurando a GUI Qt 6 (MSVC)" {
++        & $cmake -S interface-qt -B $buildGui -DCMAKE_PREFIX_PATH="$QtPrefixo"
+     }
+-    $guiGerada = "build-gui\Release\nes2gbc-gui.exe"
++    Executar "Compilando a GUI Qt 6" { & $cmake --build $buildGui --config Release }
++    $guiGerada = "$buildGui\Release\nes2gbc-gui.exe"
++}
++if (-not (Test-Path $guiGerada)) {
++    throw "GUI nao foi gerada em $guiGerada"
++}
++if (-not (Test-Path "target\release\nes2gbc.exe")) {
++    throw "nucleo nao foi gerado em target\release\nes2gbc.exe"
+ }
+ 
++# dist limpa: DLL de Qt velho misturada com GUI nova e tela estranha.
++$dist = Join-Path $raizProjeto "dist"
++if (Test-Path $dist) {
++    $distResolvida = (Resolve-Path $dist).Path
++    if ($distResolvida -ne $dist -or $distResolvida -eq $raizProjeto) {
++        throw "caminho de dist inesperado ($distResolvida); nao apago por seguranca."
++    }
++    Remove-Item -Recurse -Force $dist
++}
+ New-Item -ItemType Directory -Force dist | Out-Null
+ Copy-Item -Force $guiGerada "dist\"
+ Copy-Item -Force "target\release\nes2gbc.exe" "dist\"
+ 
+-# windeployqt copia as DLLs do Qt para junto da GUI, para ela abrir sem
+-# depender do Qt instalado.
+ $windeployqt = Join-Path $QtPrefixo "bin\windeployqt.exe"
+-if (Test-Path $windeployqt) {
+-    Executar "Copiando DLLs do Qt (windeployqt)" {
+-        & $windeployqt --release --no-translations "dist\nes2gbc-gui.exe"
++if (-not (Test-Path $windeployqt)) {
++    throw "windeployqt nao encontrado em $windeployqt; sem ele a GUI nao abre fora desta maquina."
++}
++Executar "Copiando DLLs do Qt (windeployqt)" {
++    & $windeployqt --release --no-translations "dist\nes2gbc-gui.exe"
++}
++
++# Runtime MinGW: windeployqt nem sempre copia; copiamos e exigimos.
++if ($ehMingw) {
++    foreach ($dll in @("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll")) {
++        $origem = Join-Path $mingwBin.FullName $dll
++        if (-not (Test-Path $origem)) {
++            throw "DLL do runtime MinGW nao encontrada: $origem"
++        }
++        Copy-Item -Force $origem "dist\"
+     }
+-} else {
+-    Write-Warning "windeployqt nao encontrado; a GUI vai precisar das DLLs do Qt no PATH."
+ }
+ 
+-Write-Host "Pronto: dist\nes2gbc-gui.exe (com o nucleo dist\nes2gbc.exe ao lado)"
++# Verificacao final: faltou DLL, o script falha aqui, nao na mao do usuario.
++$obrigatorios = @(
++    "dist\nes2gbc-gui.exe",
++    "dist\nes2gbc.exe",
++    "dist\platforms\qwindows.dll",
++    "dist\Qt6Core.dll",
++    "dist\Qt6Gui.dll",
++    "dist\Qt6Widgets.dll"
++)
++if ($ehMingw) {
++    $obrigatorios += @("dist\libgcc_s_seh-1.dll", "dist\libstdc++-6.dll", "dist\libwinpthread-1.dll")
++}
++$faltando = @($obrigatorios | Where-Object { -not (Test-Path $_) })
++if ($faltando) {
++    throw "deploy incompleto, faltando: $($faltando -join ', ')"
++}
++
++Write-Host "Pronto: dist\nes2gbc-gui.exe (com o nucleo dist\nes2gbc.exe ao lado, deploy verificado)"
+diff --git a/interface-qt/CMakeLists.txt b/interface-qt/CMakeLists.txt
+index 30cbde6..12e66cc 100644
+--- a/interface-qt/CMakeLists.txt
++++ b/interface-qt/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ cmake_minimum_required(VERSION 3.21)
+-project(nes2gbc-gui VERSION 0.1.0 LANGUAGES CXX)
++project(nes2gbc-gui VERSION 0.4.0 LANGUAGES CXX)
+ 
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -23,8 +23,9 @@ set_target_properties(nes2gbc-gui PROPERTIES
+     OUTPUT_NAME "nes2gbc-gui")
+ 
+ # O nucleo Rust (CLI nes2gbc) fica ao lado da GUI: e ele que a interface
+-# chama para analisar e, nos marcos M2-M4, para gerar o .gbc. Os scripts
+-# em ferramentas/ compilam o nucleo antes; aqui so copiamos se ele existir.
++# chama para analisar e gerar o .gbc. Os scripts em ferramentas/
++# compilam o nucleo antes e montam a dist limpa; aqui so copiamos se ele
++# existir. A GUI confere a versao do nucleo ao abrir.
+ if(WIN32)
+     set(NUCLEO_PADRAO "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/nes2gbc.exe")
+ else()
+diff --git a/interface-qt/src/main.cpp b/interface-qt/src/main.cpp
+index 9bd04f5..aa97995 100644
+--- a/interface-qt/src/main.cpp
++++ b/interface-qt/src/main.cpp
+@@ -5,11 +5,11 @@
+ // `nes2gbc` ao lado da GUI), chamado via QProcess; a interface só coleta
+ // caminhos/opções, mostra o relatório e o estado de cada etapa.
+ //
+-// Estado honesto dos marcos: analisar já funciona (M0/M1). Gerar o .gbc
+-// chama o núcleo, que valida e analisa, mas ainda para com erro claro
+-// enquanto IR (M2), backend SM83/runtime (M3) e shim de PPU (M4) não
+-// existem — nenhum .gbc falso é criado. Quando esses marcos chegarem, o
+-// mesmo botão passa a produzir o arquivo, sem mudar a GUI.
++// Estado honesto: analisar e gerar já funcionam para mapper 0 (NROM),
++// com IR, backend SM83, runtime e shim de PPU/joypad. Gerar arquivo não
++// é o mesmo que converter bem: o relatório do núcleo traz um veredito
++// explícito (sem risco conhecido ou COM RISCO, com os motivos), e a GUI
++// mostra esse veredito em vez de declarar sucesso silencioso.
+ 
+ #include <QApplication>
+ #include <QCheckBox>
+@@ -41,6 +41,11 @@
+ 
+ namespace {
+ 
++// A GUI e o núcleo são versionados juntos; núcleo de outra versão (por
++// exemplo um target/release velho) é recusado com aviso, não usado em
++// silêncio.
++const QString VERSAO_ESPERADA = QStringLiteral("0.4.0");
++
+ QString localizar_nucleo() {
+     const QString do_ambiente = qEnvironmentVariable("NES2GBC_NUCLEO");
+     if (!do_ambiente.isEmpty() && QFileInfo::exists(do_ambiente)) {
+@@ -83,6 +88,9 @@ public:
+             "Nesta versão: mapper 0 (NROM), vídeo e joypad funcionais, "
+             "som de pulso aproximado."));
+         const QString nucleo = localizar_nucleo();
++        if (!nucleo.isEmpty()) {
++            verificar_versao_nucleo(nucleo);
++        }
+         if (nucleo.isEmpty()) {
+             registrar(QStringLiteral(
+                 "AVISO: núcleo Rust (executável nes2gbc) não encontrado ao lado "
+@@ -96,6 +104,9 @@ public:
+ 
+     void definir_entrada(const QString &caminho) {
+         campo_entrada_->setText(caminho);
++        // Trocar a entrada invalida a saída manual anterior: o segundo
++        // jogo não pode mirar o .gbc do primeiro.
++        saida_manual_ = false;
+         sugerir_saida();
+         atualizar_etapas(false, false);
+     }
+@@ -135,7 +146,30 @@ private:
+     QPlainTextEdit *relatorio_ = nullptr;
+     QLabel *etapas_ = nullptr;
+     QProcess *processo_ = nullptr;
++    QTimer *temporizador_ = nullptr;
+     bool saida_manual_ = false;
++    bool processo_encerrado_ = false;
++
++    void verificar_versao_nucleo(const QString &nucleo) {
++        QProcess processo;
++        processo.start(nucleo, {QStringLiteral("versao")});
++        if (!processo.waitForFinished(3000)) {
++            processo.kill();
++            registrar(QStringLiteral(
++                "AVISO: o núcleo não respondeu ao comando versao em 3 s; "
++                "ele pode ser antigo ou estar travado: ") + nucleo);
++            return;
++        }
++        const QString saida =
++            QString::fromUtf8(processo.readAllStandardOutput()).trimmed();
++        if (saida != QStringLiteral("nes2gbc ") + VERSAO_ESPERADA) {
++            registrar(QStringLiteral(
++                "AVISO: versão do núcleo diferente da GUI. Esperado nes2gbc %1, "
++                "o executável respondeu: %2 (%3). Recompile tudo com o script "
++                "em ferramentas/ para não misturar versões.")
++                          .arg(VERSAO_ESPERADA, saida.isEmpty() ? QStringLiteral("(nada)") : saida, nucleo));
++        }
++    }
+ 
+     void montar_interface() {
+         auto *central = new QWidget(this);
+@@ -205,7 +239,7 @@ private:
+ 
+         opcao_detalhes_ = new QCheckBox(
+             QStringLiteral("Relatório detalhado (funções, blocos e instruções)"), grupo);
+-        opcao_detalhes_->setChecked(true);
++        opcao_detalhes_->setChecked(false);
+         grade->addWidget(opcao_detalhes_);
+         raiz->addWidget(grupo);
+ 
+@@ -301,6 +335,9 @@ private:
+             return;
+         }
+         const QString nucleo = localizar_nucleo();
++        if (!nucleo.isEmpty()) {
++            verificar_versao_nucleo(nucleo);
++        }
+         if (nucleo.isEmpty()) {
+             QMessageBox::critical(
+                 this, QStringLiteral("nes2gbc"),
+@@ -316,13 +353,57 @@ private:
+         statusBar()->showMessage(titulo + QStringLiteral("…"));
+ 
+         processo_ = new QProcess(this);
++        processo_encerrado_ = false;
+         processo_->setProcessChannelMode(QProcess::MergedChannels);
++        temporizador_ = new QTimer(this);
++        temporizador_->setSingleShot(true);
++        temporizador_->setInterval(120000);
++        connect(temporizador_, &QTimer::timeout, this, [this] {
++            if (processo_ != nullptr) {
++                registrar(QStringLiteral(
++                    "[erro] o núcleo passou de 120 s e foi encerrado; "
++                    "a conversão pode estar travada."));
++                processo_->kill();
++            }
++        });
++        temporizador_->start();
++        connect(processo_, &QProcess::errorOccurred, this,
++                [this, ao_terminar](QProcess::ProcessError erro) {
++                    if (erro != QProcess::FailedToStart || processo_encerrado_) {
++                        return;
++                    }
++                    processo_encerrado_ = true;
++                    if (temporizador_ != nullptr) {
++                        temporizador_->stop();
++                        temporizador_->deleteLater();
++                        temporizador_ = nullptr;
++                    }
++                    registrar(QStringLiteral(
++                        "[erro] não consegui iniciar o núcleo (DLL, permissão "
++                        "ou executável inválido)."));
++                    processo_->deleteLater();
++                    processo_ = nullptr;
++                    botao_analisar_->setEnabled(true);
++                    botao_gerar_->setEnabled(true);
++                    botao_teste_->setEnabled(true);
++                    statusBar()->showMessage(QStringLiteral("Núcleo não iniciou"));
++                    ao_terminar(false);
++                });
+         connect(processo_, &QProcess::readyReadStandardOutput, this, [this] {
+             relatorio_->appendPlainText(
+                 QString::fromUtf8(processo_->readAllStandardOutput()).trimmed());
+         });
+         connect(processo_, &QProcess::finished, this,
+                 [this, ao_terminar](int codigo, QProcess::ExitStatus estado) {
++                    if (processo_encerrado_) {
++                        return;
++                    }
++                    processo_encerrado_ = true;
++                    if (temporizador_ != nullptr) {
++                        temporizador_->stop();
++                        temporizador_->deleteLater();
++                        temporizador_ = nullptr;
++                    }
+                     const bool sucesso =
+                         estado == QProcess::NormalExit && codigo == 0;
+                     processo_->deleteLater();
