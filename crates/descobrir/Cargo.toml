@@ -1,0 +1,10 @@
+[package]
+name = "descobrir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Descoberta estatica de codigo e CFG do nes2gbc"
+
+[dependencies]
+ines = { path = "../ines" }
+mos6502 = { path = "../mos6502" }

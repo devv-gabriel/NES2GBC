@@ -1,0 +1,6 @@
+[package]
+name = "ines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Parser iNES e NES 2.0 do nes2gbc"

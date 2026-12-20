@@ -1,0 +1,16 @@
+[package]
+name = "gerar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Backend SM83, runtime e layout MBC5 do nes2gbc"
+
+[dependencies]
+ines = { path = "../ines" }
+mos6502 = { path = "../mos6502" }
+descobrir = { path = "../descobrir" }
+ir = { path = "../ir" }
+semantica = { path = "../semantica" }
+
+[dev-dependencies]
+sm83 = { path = "../sm83" }

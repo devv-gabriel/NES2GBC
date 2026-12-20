@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ines",
+    "crates/mos6502",
+    "crates/descobrir",
+    "crates/ir",
+    "crates/sm83",
+    "crates/cli",
+    "crates/gerar",
+    "crates/semantica",
+]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-only"
+version = "0.5.5"
+
+[profile.release]
+lto = true
+codegen-units = 1

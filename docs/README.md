@@ -69,3 +69,8 @@ pacote de entrega da etapa.
 - [`arquitetura.md`](arquitetura.md) — desenho original do tradutor
   opcode a opcode (0.1–0.5.5). Mantido como registro; **não**
   descreve a arquitetura atual.
+
+## Licença
+
+O nes2gbc é licenciado sob a GNU GPL v3 (GPL-3.0-only); o texto
+completo está no arquivo `LICENSE` na raiz do projeto.

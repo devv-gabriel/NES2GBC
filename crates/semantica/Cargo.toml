@@ -1,0 +1,11 @@
+[package]
+name = "semantica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Maquina semantica do NES no PC: oraculo fiel, IR semantica e elevacao guiada por trace"
+
+[dependencies]
+ines = { path = "../ines" }
+mos6502 = { path = "../mos6502" }
+descobrir = { path = "../descobrir" }

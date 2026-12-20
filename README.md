@@ -12,7 +12,7 @@ não inclui ROM de jogo nenhum.
 
 ## A ideia: máquina semântica
 
-A arquitetura atual é a proposta (19/12/2026), depois de a
+A arquitetura atual (19/12/2026), depois de a
 tradução opcode a opcode (versões 0.1–0.5.5) se mostrar o caminho
 errado — gráficos remendados, som dessincronizado, fluidez estranha:
 
@@ -243,3 +243,14 @@ nes2gbc/
 ├─ docs/          documentação (índice em docs/README.md)
 └─ runtime/       notas do runtime emitido pelo crate gerar
 ```
+
+## Licença
+
+O nes2gbc é software livre, licenciado sob a **GNU General Public
+License, versão 3** (GPL-3.0-only), conforme definida pelo desenvolvedor.
+O texto completo da licença está no arquivo [LICENSE](LICENSE), e os
+arquivos-fonte trazem o cabeçalho com o identificador SPDX.
+
+Os ROMs de entrada são do usuário; nenhum ROM de jogo acompanha o
+projeto nem os pacotes de código-fonte, e a licença do nes2gbc não
+concede nenhum direito sobre os jogos convertidos.

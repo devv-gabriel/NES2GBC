@@ -1,0 +1,6 @@
+[package]
+name = "mos6502"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Decodificador oficial do MOS 6502 usado no NES"
