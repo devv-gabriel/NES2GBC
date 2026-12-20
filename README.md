@@ -12,7 +12,7 @@ não inclui ROM de jogo nenhum.
 
 ## A ideia: máquina semântica
 
-A arquitetura atual é a proposta de Gabriel (19/12/2026), depois de a
+A arquitetura atual é a proposta (19/12/2026), depois de a
 tradução opcode a opcode (versões 0.1–0.5.5) se mostrar o caminho
 errado — gráficos remendados, som dessincronizado, fluidez estranha:
 
@@ -60,7 +60,7 @@ T do GBC por ciclo do NES. Detalhes em
 ## Estado atual medido
 
 Jogo de referência: **Antarctic Adventure** (mapper 0/NROM, PRG de
-16 KiB, CHR de 8 KiB), na cópia de Gabriel. Estado: **etapa 6** da
+16 KiB, CHR de 8 KiB). Estado: **etapa 6** da
 máquina semântica (correção a partir do vídeo em hardware real),
 aguardando reteste no aparelho. Não é 100% nem 60/s — os números:
 
@@ -111,7 +111,7 @@ ainda não foi testado.
 
 ## Como compilar
 
-### Windows (máquina do Gabriel: Qt 6.12.1 MinGW em `C:\Qt`)
+### Windows
 
 Feche a GUI antes de recompilar — executável aberto trava a pasta
 `dist\` e a cópia falha. Na pasta do projeto, PowerShell comum:
@@ -243,9 +243,3 @@ nes2gbc/
 ├─ docs/          documentação (índice em docs/README.md)
 └─ runtime/       notas do runtime emitido pelo crate gerar
 ```
-
-## Licença
-
-Ainda não definida por Gabriel. Até lá, trate o código como privado.
-Os ROMs de entrada são do usuário; nenhum ROM de jogo acompanha o
-projeto nem os pacotes de código-fonte.
