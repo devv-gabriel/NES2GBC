@@ -75,3 +75,5 @@ pub const VIDEO_SUJO_ATUAL: u16 = 0xcb20;
 pub const OAM_BUFFER_GBC: u16 = 0xcd00; // 160 bytes, fonte do DMA FF46
 pub const JANELA_BUFFER: u16 = 0xcc00; // 1 KiB, fonte do GDMA da janela
 pub const VBLANK_TOTAL: u16 = 0xcb21;
+pub const PPU_T: u16 = 0xcb22; // registrador t do loopy (u16)
+pub const PPU_X_FINO: u16 = 0xcb24; // x fino do loopy (3 bits)

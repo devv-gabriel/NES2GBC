@@ -246,7 +246,7 @@ pub fn gerar(rom: &Rom, descoberta: &Descoberta) -> Result<ResultadoGeracao, Err
     rom_gbc[0x0103] = 0x01;
     rom_gbc[0x0104..0x0134].copy_from_slice(&LOGO_NINTENDO);
     rom_gbc[0x0134..0x0134 + 7].copy_from_slice(b"NES2GBC");
-    rom_gbc[0x0143] = 0x80; // compativel com GBC (usa recursos dele)
+    rom_gbc[0x0143] = 0xc0; // somente GBC: usa GDMA, bancos de VRAM e paletas de cor
     rom_gbc[0x0147] = 0x1b; // MBC5 + RAM + bateria
     rom_gbc[0x0148] = match bancos {
         8 => 2,   // 128 KiB

@@ -1,0 +1,113 @@
+diff --git a/crates/cli/src/main.rs b/crates/cli/src/main.rs
+index 3d662ab..ae45015 100644
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -34,6 +34,100 @@ fn ler_rom(caminho: &str) -> Result<ines::Rom, String> {
+     ines::analisar(&bytes).map_err(|erro| format!("{caminho}: {erro}"))
+ }
+ 
++/// Classifica o ROM inteiro para decidir o destino de cada parte no
++/// GBC: codigo vira SM83, CHR vira tiles nos bancos de VRAM, texto e
++/// tabelas ficam como dados na PRG copiada, acessos a PPU/APU/joypad
++/// viram chamadas ao shim. O que nao se classifica e dito como tal.
++fn classificar(rom: &ines::Rom, descoberta: &descobrir::Descoberta) {
++    use mos6502::ModoEndereco;
++    let (mut video, mut audio, mut joypad, mut dma_oam, mut paleta) = (0, 0, 0, 0, 0);
++    for instrucao in descoberta.instrucoes.values() {
++        if !matches!(
++            instrucao.modo,
++            ModoEndereco::Absoluto | ModoEndereco::AbsolutoX | ModoEndereco::AbsolutoY
++        ) {
++            continue;
++        }
++        match instrucao.operando {
++            0x2000..=0x3fff => video += 1,
++            0x4000..=0x4013 | 0x4015 | 0x4017 => audio += 1,
++            0x4014 => dma_oam += 1,
++            0x4016 => joypad += 1,
++            _ => {}
++        }
++        if instrucao.operando == 0x2007 {
++            paleta += 1;
++        }
++    }
++    // Texto: sequencias imprimiveis fora do codigo descoberto.
++    let base = if rom.prg.len() == 16 * 1024 { 0xc000usize } else { 0x8000 };
++    let mut textos: Vec<(usize, String)> = Vec::new();
++    let mut inicio: Option<usize> = None;
++    for i in 0..=rom.prg.len() {
++        let imprimivel = i < rom.prg.len()
++            && !descoberta.bytes_codigo.contains(&i)
++            && (0x20..=0x7e).contains(&rom.prg[i]);
++        match (imprimivel, inicio) {
++            (true, None) => inicio = Some(i),
++            (false, Some(comeco)) => {
++                if i - comeco >= 4 {
++                    textos.push((
++                        base + comeco,
++                        String::from_utf8_lossy(&rom.prg[comeco..i]).into_owned(),
++                    ));
++                }
++                inicio = None;
++            }
++            _ => {}
++        }
++    }
++    // CHR: tiles em branco e desenhados por metade (pattern tables).
++    let tiles = |metade: usize| -> (usize, usize) {
++        let mut desenhados = 0;
++        for tile in 0..256 {
++            let ini = metade * 4096 + tile * 16;
++            if ini + 16 <= rom.chr.len() && rom.chr[ini..ini + 16].iter().any(|b| *b != 0) {
++                desenhados += 1;
++            }
++        }
++        (desenhados, 256 - desenhados)
++    };
++    let (bg_desenhados, bg_brancos) = tiles(0);
++    let (spr_desenhados, spr_brancos) = tiles(1);
++    let dados = rom.prg.len() - descoberta.bytes_codigo.len();
++    println!("classificacao do ROM (destino de cada parte no GBC):");
++    println!(
++        "  codigo: {} instrucoes, {} bytes -> SM83 traduzido em bancos MBC5",
++        descoberta.instrucoes.len(),
++        descoberta.bytes_codigo.len()
++    );
++    println!(
++        "  dados/tabelas/texto: {dados} bytes da PRG fora do codigo -> copiados como dados, lidos pelo codigo traduzido"
++    );
++    println!(
++        "  video: {video} acessos a $2000-$3FFF ({paleta} a $2007) -> shim de PPU, janela GDMA no VBlank"
++    );
++    println!(
++        "  sprites: {dma_oam} DMA de OAM ($4014) -> OAM convertida e enviada por DMA FF46; pattern table 1: {spr_desenhados} tiles desenhados, {spr_brancos} em branco"
++    );
++    println!(
++        "  fundo: pattern table 0: {bg_desenhados} tiles desenhados, {bg_brancos} em branco -> VRAM banco 0/1 conforme ctrl bit4"
++    );
++    println!(
++        "  audio: {audio} acessos a APU ($4000-$4017) -> pulsos aproximados em CH1/CH2; triangulo/ruido/DPCM sem equivalente ainda"
++    );
++    println!("  joypad: {joypad} acessos a $4016 -> joypad do GBC amostrado");
++    if textos.is_empty() {
++        println!("  texto legivel: nenhum trecho ASCII fora do codigo (fonte pode ser tiles, nao texto)");
++    } else {
++        println!("  texto legivel: {} trecho(s), primeiros:", textos.len());
++        for (endereco, texto) in textos.iter().take(8) {
++            println!("    ${endereco:04X}: {texto:?}");
++        }
++    }
++}
++
++
+ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
+     let rom = ler_rom(caminho)?;
+     let cabecalho = &rom.cabecalho;
+@@ -117,6 +211,7 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
+         descoberta.total_prg,
+         descoberta.cobertura_percentual()
+     );
++    classificar(&rom, &descoberta);
+     println!(
+         "saltos indiretos nao resolvidos: {}",
+         descoberta.saltos_indiretos_nao_resolvidos.len()
