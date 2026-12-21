@@ -115,6 +115,12 @@ pub fn catalogo() -> Vec<Capacidade> {
             limite: 16 * 1024,
         },
         Capacidade {
+            nome: "mbc5_bancos",
+            descricao: "MBC5: bancos de 16 KiB em $4000-$7FFF (codigo, PRG por banco, CHR, tabela do despachante por banco PRG)",
+            custo_t: 20,
+            limite: 512,
+        },
+        Capacidade {
             nome: "wram_bancos",
             descricao: "WRAM 32 KiB: $C000 fixo + $D000 em 7 bancos (SVBK); troca custa ldh",
             custo_t: 12,
@@ -338,6 +344,16 @@ pub fn avaliar_efeito(efeito: EfeitoClassificado) -> Avaliacao {
             reescrita: None,
             observacao: "endereço calculado: atalhos inline RAM/SRAM/ROM; dispositivo vai pela \
                          rotina genérica de mapa (rede de segurança, não caminho principal)"
+                .to_string(),
+        },
+        EscritaMapper => Avaliacao {
+            cabe: true,
+            custo_t: 160,
+            capacidade: "mbc5_bancos",
+            reescrita: shim("escrever_mapper"),
+            observacao: "UxROM: estado do banco PRG + tabela do despachante por banco (MBC5); \
+                         CNROM: reconversao do banco CHR de 8 KiB para a VRAM (LCD desligada, \
+                         nao e troca no meio da varredura); MMC1: so oraculo/IR nesta etapa"
                 .to_string(),
         },
         Nenhum => Avaliacao {
@@ -616,8 +632,47 @@ pub fn custo_por_quadro(
 ) -> CustoQuadro {
     let quadros = quadros.max(1);
     let mut codigo_total: u128 = 0;
-    for (endereco, contagem) in &trace.contagem {
-        if let Some(no) = programa.no_em(*endereco) {
+    // Contagem qualificada por banco (etapa 8); trace antigo sem
+    // banco cai na contagem so-endereco.
+    let contagem_banco: Vec<((u16, u16), u64)> = if trace.contagem_banco.is_empty() {
+        trace
+            .contagem
+            .iter()
+            .map(|(endereco, contagem)| ((0, *endereco), *contagem))
+            .collect()
+    } else {
+        trace
+            .contagem_banco
+            .iter()
+            .map(|(identidade, contagem)| (*identidade, *contagem))
+            .collect()
+    };
+    // Lacos de espera pelo VBlank (BIT $2002 / BPL de volta, ou JMP
+    // para si mesmo) sao espera, nao trabalho: no oraculo giram
+    // milhares de vezes por quadro e inflariam a estimativa. O
+    // rebaixador poe fronteira de NMI na cabeca desses lacos.
+    let mut espera: std::collections::BTreeSet<(u16, u16)> = Default::default();
+    for bloco in &programa.blocos {
+        for par in bloco.nos.windows(2) {
+            let (leitura, desvio) = (&par[0], &par[1]);
+            if leitura.efeito == EfeitoClassificado::LerEstadoPpu
+                && matches!(desvio.operacao, Operacao::DesviarSe { destino, .. } if destino == leitura.endereco)
+            {
+                espera.insert((leitura.banco, leitura.endereco));
+                espera.insert((desvio.banco, desvio.endereco));
+            }
+        }
+    }
+    for ((banco, endereco), contagem) in &contagem_banco {
+        if espera.contains(&(*banco, *endereco)) {
+            continue;
+        }
+        let no = if trace.contagem_banco.is_empty() {
+            programa.no_em(*endereco)
+        } else {
+            programa.no_em_banco(*banco, *endereco)
+        };
+        if let Some(no) = no {
             // Laço de espera (JMP para si mesmo, ex.: $F291 do
             // Antarctic) é espera pelo NMI, não trabalho: no oráculo
             // ele gira milhares de vezes por quadro e inflava a
@@ -670,8 +725,10 @@ pub fn custo_por_quadro(
         total_t,
         orcamento_t,
         estoura_por_t: total_t.saturating_sub(orcamento_t),
-        // 8.388.608 T/s divididos pelo custo de um quadro de lógica.
-        quadros_logica_estimados: 8_388_608.0 / total_t.max(1) as f64,
+        // 8.388.608 T/s divididos pelo custo de um quadro de lógica,
+        // com teto na cadência do NES: caber no orçamento não acelera
+        // o jogo além dos ~60,1 quadros/s do NMI.
+        quadros_logica_estimados: (8_388_608.0 / total_t.max(1) as f64).min(60.0988),
         nao_cabem,
         reescritas,
     }
@@ -808,6 +865,7 @@ mod testes {
 
     fn no(endereco: u16, operacao: Operacao, efeito: EfeitoClassificado) -> NoSemantico {
         NoSemantico {
+            banco: 1,
             endereco,
             operacao,
             efeito,
@@ -820,6 +878,7 @@ mod testes {
     #[test]
     fn bloco_detecta_par_de_latch_e_laco_de_copia() {
         let bloco = BlocoSemantico {
+            banco: 1,
             inicio: 0xc000,
             nos: vec![
                 no(
@@ -846,7 +905,7 @@ mod testes {
                     EfeitoClassificado::Nenhum,
                 ),
             ],
-            sucessores: vec![(TipoAresta::DesvioTomado, 0xc006)],
+            sucessores: vec![(TipoAresta::DesvioTomado, (1, 0xc006))],
         };
         let custo = avaliar_bloco(&bloco);
         assert!(custo.custo_t > 0);

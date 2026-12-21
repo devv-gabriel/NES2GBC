@@ -103,51 +103,16 @@
 //! antes do quadro 0 (esses ciclos não entram em
 //! `ciclos_cpu_no_quadro` do primeiro quadro).
 
+use crate::apresentacao::EventoApresentacao;
 use crate::{Efeito, QuadroReferencia, Trace};
 use ines::{Espelhamento, Rom};
 use mos6502::{decodificar, Instrucao, Mnemonico, ModoEndereco};
 
 // ---------------------------------------------------------------------------
-// Espelhamento efetivo (réplica de crates/gerar/src/lib.rs)
+// Espelhamento efetivo: vem do perfil resolvido (etapa 9). O Antarctic
+// Adventure forca vertical pelo perfil de jogo (CRC32), nao mais por
+// excecao replicada aqui e no gerador.
 // ---------------------------------------------------------------------------
-
-fn crc32(partes: &[&[u8]]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for parte in partes {
-        for &byte in *parte {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-    }
-    !crc
-}
-
-/// CRC32 (PRG+CHR) das variantes conhecidas do Antarctic Adventure:
-/// a japonesa catalogada e a tradução que Gabriel usa. Só para elas o
-/// espelhamento é forçado; outro NROM-128 qualquer segue o cabeçalho,
-/// porque há jogo NROM-128 horizontal de verdade.
-const CRC_ANTARCTIC: [u32; 2] = [0x163e_ccae, 0x3602_4195];
-
-/// Espelhamento efetivo: a placa KONAMI-NROM-128 do Antarctic Adventure
-/// usa espelhamento vertical, mesmo quando o cabeçalho iNES da tradução
-/// diz horizontal. A placa manda, não o cabeçalho.
-fn espelhamento_efetivo(rom: &Rom) -> Espelhamento {
-    let antarctic = rom.cabecalho.mapper == 0
-        && rom.prg.len() == 16 * 1024
-        && rom.chr.len() == 8 * 1024
-        && CRC_ANTARCTIC.contains(&crc32(&[&rom.prg, &rom.chr]));
-    if antarctic {
-        Espelhamento::Vertical
-    } else {
-        rom.cabecalho.espelhamento
-    }
-}
 
 // ---------------------------------------------------------------------------
 // PPU
@@ -173,9 +138,17 @@ struct Ppu {
     /// telas).
     nametables: Vec<u8>,
     espelhamento: Espelhamento,
-    /// CHR ROM (8 KiB) ou CHR RAM (8 KiB zerada).
+    /// CHR ROM inteira (todos os bancos) ou CHR RAM (8 KiB zerada).
     chr: Vec<u8>,
     chr_ram: bool,
+    /// Deslocamentos (bytes) dos bancos CHR de 4 KiB mapeados em
+    /// $0000/$1000 da PPU (etapa 8: CNROM troca 8 KiB, MMC1 troca
+    /// 4+4 ou 8 KiB). Quem escreve e o mapper do oraculo.
+    chr_desloc_baixo: usize,
+    chr_desloc_alto: usize,
+    /// MMC1 tela unica: Some(0/1) forca todas as nametables na
+    /// fisica indicada, ignorando o espelhamento do cabecalho.
+    tela_unica: Option<u16>,
     scanline: u16, // 0..=261
     dot: u16,      // 0..=340
     quadro_impar: bool,
@@ -185,11 +158,12 @@ struct Ppu {
     /// Primeiro x (0..=254) em que fundo e sprite 0 colidem no scanline
     /// corrente, pré-calculado no início dele.
     hit_sprite0_x: Option<u16>,
+    eventos_apresentacao: Vec<EventoApresentacao>,
+    coletar_eventos: bool,
 }
 
 impl Ppu {
-    fn novo(rom: &Rom) -> Ppu {
-        let espelhamento = espelhamento_efetivo(rom);
+    fn novo(rom: &Rom, espelhamento: Espelhamento) -> Ppu {
         let tamanho_nt = if espelhamento == Espelhamento::QuatroTelas {
             4096
         } else {
@@ -201,6 +175,9 @@ impl Ppu {
             (rom.chr.clone(), false)
         };
         Ppu {
+            chr_desloc_baixo: 0,
+            chr_desloc_alto: 4096,
+            tela_unica: None,
             controle: 0,
             mascara: 0,
             vblank: false,
@@ -224,6 +201,8 @@ impl Ppu {
             nmi_pendente: false,
             ultimo_barramento: 0,
             hit_sprite0_x: None,
+            eventos_apresentacao: Vec::new(),
+            coletar_eventos: false,
         }
     }
 
@@ -231,10 +210,18 @@ impl Ppu {
         self.mascara & 0x18 != 0
     }
 
+    fn deslocamento_chr(&self, endereco: u16) -> usize {
+        if endereco < 0x1000 {
+            self.chr_desloc_baixo + endereco as usize
+        } else {
+            self.chr_desloc_alto + (endereco - 0x1000) as usize
+        }
+    }
+
     fn ler_vram(&self, endereco: u16) -> u8 {
         let endereco = endereco & 0x3fff;
         match endereco {
-            0x0000..=0x1fff => self.chr[endereco as usize],
+            0x0000..=0x1fff => self.chr[self.deslocamento_chr(endereco)],
             0x2000..=0x3eff => {
                 let indice = (endereco - 0x2000) & 0x0fff;
                 self.nametables[self.indice_fisico_nt(indice)]
@@ -248,7 +235,8 @@ impl Ppu {
         match endereco {
             0x0000..=0x1fff => {
                 if self.chr_ram {
-                    self.chr[endereco as usize] = valor;
+                    let desloc = self.deslocamento_chr(endereco);
+                    self.chr[desloc] = valor;
                 }
             }
             0x2000..=0x3eff => {
@@ -265,6 +253,9 @@ impl Ppu {
 
     /// Nametable lógica (0..0xFFF) → índice físico conforme espelhamento.
     fn indice_fisico_nt(&self, indice: u16) -> usize {
+        if let Some(unica) = self.tela_unica {
+            return unica as usize * 1024 + (indice & 0x03ff) as usize;
+        }
         let banco = match self.espelhamento {
             // Horizontal: NT0=NT1 (topo), NT2=NT3 (base).
             Espelhamento::Horizontal => (indice >> 11) & 1,
@@ -302,6 +293,21 @@ impl Ppu {
     }
 
     fn escrever_registrador(&mut self, registrador: u8, valor: u8) {
+        if self.coletar_eventos {
+            self.eventos_apresentacao.push(EventoApresentacao::EscritaPpu {
+                registrador,
+                valor,
+                scanline: self.scanline,
+                dot: self.dot,
+            });
+            if registrador == 7 {
+                self.eventos_apresentacao.push(EventoApresentacao::EscritaVram {
+                    endereco: self.v & 0x3fff,
+                    valor,
+                    scanline: self.scanline,
+                });
+            }
+        }
         match registrador {
             0 => {
                 let nmi_antes = self.controle & 0x80 != 0;
@@ -598,6 +604,12 @@ impl Ppu {
         }
         if self.scanline < 240 && (1..=256).contains(&self.dot) {
             if self.hit_sprite0_x == Some(self.dot - 1) {
+                if !self.sprite0_hit && self.coletar_eventos {
+                    self.eventos_apresentacao.push(EventoApresentacao::HitSprite0 {
+                        scanline: self.scanline,
+                        dot: self.dot,
+                    });
+                }
                 self.sprite0_hit = true;
             }
         }
@@ -932,12 +944,173 @@ mod flag {
     pub const NEGATIVO: u8 = 0x80;
 }
 
+/// Estado do mapper (etapa 8). Bancos fisicos mapeados nas janelas
+/// da CPU ($8000/$C000, 16 KiB) e da PPU ($0000/$1000, 4 KiB).
+///
+/// - UxROM (2): escrita em $8000-$FFFF seleciona o banco de $8000
+///   (bits baixos, mascara pela quantidade de bancos); ultimo banco
+///   fixo em $C000. Conflito de barramento: o valor efetivo e
+///   `valor & byte_da_rom_no_endereco`, como na placa UNROM/UOROM.
+///   Banco inicial 0 (no hardware e indefinido; deterministico aqui
+///   e declarado — jogo correto inicializa antes de usar).
+/// - CNROM (3): escrita seleciona o banco CHR de 8 KiB (bits baixos),
+///   com o mesmo conflito de barramento. PRG fixa como NROM.
+/// - MMC1 (1): registrador serial de 5 bits ($8000-$FFFF, bit7
+///   reseta e forca modo PRG fixo-alto); registradores por faixa de
+///   endereco: controle $8000 (espelhamento, modo PRG, modo CHR),
+///   CHR0 $A000, CHR1 $C000, PRG $E000. Sem conflito de barramento.
+///   Reset: controle com bits 2-3 = 11 (fixo-alto), como o hardware.
+///   Escrita em ciclos consecutivos (o truque de RMW/inc) nao e
+///   modelada: cada escrita conta um bit, como a maioria dos
+///   emuladores simples; declarado.
+struct Mapper {
+    tipo: u16,
+    bancos_prg: usize,
+    /// Bancos CHR de 4 KiB (0 = CHR RAM de 8 KiB = 2 bancos).
+    bancos_chr_4k: usize,
+    prg_baixo: usize,
+    prg_alto: usize,
+    chr_baixo_4k: usize,
+    chr_alto_4k: usize,
+    // MMC1
+    mmc1_deslocamento: u8,
+    mmc1_contagem: u8,
+    mmc1_controle: u8,
+    mmc1_chr0: u8,
+    mmc1_chr1: u8,
+    mmc1_prg: u8,
+}
+
+impl Mapper {
+    fn novo(rom: &Rom) -> Mapper {
+        let bancos_prg = ines::bancos_prg_16k(rom).max(1);
+        let bancos_chr_4k = if rom.chr.is_empty() { 2 } else { rom.chr.len() / 4096 };
+        let (prg_baixo, prg_alto) = match rom.cabecalho.mapper {
+            2 | 1 => (0, bancos_prg - 1),
+            _ if bancos_prg == 1 => (0, 0),
+            _ => (0, 1),
+        };
+        Mapper {
+            tipo: rom.cabecalho.mapper,
+            bancos_prg,
+            bancos_chr_4k,
+            prg_baixo,
+            prg_alto,
+            chr_baixo_4k: 0,
+            chr_alto_4k: 1 % bancos_chr_4k.max(1),
+            mmc1_deslocamento: 0,
+            mmc1_contagem: 0,
+            mmc1_controle: 0x0c,
+            mmc1_chr0: 0,
+            mmc1_chr1: 0,
+            mmc1_prg: 0,
+        }
+    }
+
+    fn aplicar_mmc1(&mut self, ppu: &mut Ppu) {
+        // Espelhamento: 0/1 tela unica baixa/alta, 2 vertical, 3 horizontal.
+        match self.mmc1_controle & 0x03 {
+            0 => ppu.tela_unica = Some(0),
+            1 => ppu.tela_unica = Some(1),
+            2 => {
+                ppu.tela_unica = None;
+                ppu.espelhamento = Espelhamento::Vertical;
+            }
+            _ => {
+                ppu.tela_unica = None;
+                ppu.espelhamento = Espelhamento::Horizontal;
+            }
+        }
+        // PRG: modo (controle bits 2-3) 0/1 = 32 KiB (bit0 ignorado),
+        // 2 = fixo-baixo (banco 0 em $8000), 3 = fixo-alto.
+        let mascara = self.bancos_prg - 1;
+        let prg = (self.mmc1_prg & 0x0f) as usize & mascara;
+        match (self.mmc1_controle >> 2) & 0x03 {
+            0 | 1 => {
+                self.prg_baixo = prg & !1;
+                self.prg_alto = (prg & !1) | 1;
+            }
+            2 => {
+                self.prg_baixo = 0;
+                self.prg_alto = prg;
+            }
+            _ => {
+                self.prg_baixo = prg;
+                self.prg_alto = self.bancos_prg - 1;
+            }
+        }
+        // CHR: bit4 = 0 -> 8 KiB (CHR0, bit0 ignorado); 1 -> 4+4.
+        let mascara_chr = self.bancos_chr_4k - 1;
+        if self.mmc1_controle & 0x10 == 0 {
+            let base = ((self.mmc1_chr0 & 0x1e) as usize) & mascara_chr;
+            self.chr_baixo_4k = base;
+            self.chr_alto_4k = (base + 1) & mascara_chr;
+        } else {
+            self.chr_baixo_4k = (self.mmc1_chr0 as usize) & mascara_chr;
+            self.chr_alto_4k = (self.mmc1_chr1 as usize) & mascara_chr;
+        }
+        self.sincronizar_chr(ppu);
+    }
+
+    fn sincronizar_chr(&self, ppu: &mut Ppu) {
+        ppu.chr_desloc_baixo = self.chr_baixo_4k * 4096;
+        ppu.chr_desloc_alto = self.chr_alto_4k * 4096;
+    }
+
+    /// Escrita em $8000-$FFFF. `byte_rom` e o byte da PRG no endereco
+    /// (conflito de barramento UxROM/CNROM). Devolve o valor efetivo.
+    fn escrever(&mut self, ppu: &mut Ppu, endereco: u16, valor: u8, byte_rom: u8) -> u8 {
+        match self.tipo {
+            2 => {
+                let efetivo = valor & byte_rom;
+                self.prg_baixo = (efetivo as usize) & (self.bancos_prg - 1);
+                efetivo
+            }
+            3 => {
+                let efetivo = valor & byte_rom;
+                let bancos_8k = (self.bancos_chr_4k / 2).max(1);
+                let banco = (efetivo as usize) & (bancos_8k - 1);
+                self.chr_baixo_4k = banco * 2;
+                self.chr_alto_4k = banco * 2 + 1;
+                self.sincronizar_chr(ppu);
+                efetivo
+            }
+            1 => {
+                if valor & 0x80 != 0 {
+                    self.mmc1_deslocamento = 0;
+                    self.mmc1_contagem = 0;
+                    self.mmc1_controle |= 0x0c;
+                    self.aplicar_mmc1(ppu);
+                    return valor;
+                }
+                self.mmc1_deslocamento |= (valor & 1) << self.mmc1_contagem;
+                self.mmc1_contagem += 1;
+                if self.mmc1_contagem == 5 {
+                    let registrador = self.mmc1_deslocamento & 0x1f;
+                    self.mmc1_deslocamento = 0;
+                    self.mmc1_contagem = 0;
+                    match endereco {
+                        0x8000..=0x9fff => self.mmc1_controle = registrador,
+                        0xa000..=0xbfff => self.mmc1_chr0 = registrador,
+                        0xc000..=0xdfff => self.mmc1_chr1 = registrador,
+                        _ => self.mmc1_prg = registrador,
+                    }
+                    self.aplicar_mmc1(ppu);
+                }
+                valor
+            }
+            _ => valor,
+        }
+    }
+}
+
 /// O oráculo completo. Além de executar a CPU
 /// ([`executar_quadro`](Oraculo::executar_quadro)), expõe o barramento e
 /// o relógio para o interpretador da IR executar a própria semântica de
 /// CPU sobre o mesmo modelo de dispositivos.
 pub struct Oraculo {
     prg: Vec<u8>,
+    mapper: Mapper,
     ram: Box<[u8; 2048]>,
     /// RAM de trabalho em $6000-$7FFF (presente em algumas placas NROM;
     /// zerada e gravável).
@@ -967,34 +1140,25 @@ pub struct Oraculo {
 }
 
 impl Oraculo {
-    /// Cria o oráculo para uma ROM mapper 0 (PRG 16/32 KiB, CHR ROM de
-    /// 8 KiB ou CHR RAM). Fora disso, erro claro. O espelhamento segue o
-    /// cabeçalho, exceto os CRC32 conhecidos do Antarctic Adventure, que
-    /// forçam vertical (placa KONAMI-NROM-128).
+    /// Cria o oráculo para uma ROM do escopo da etapa 8 (mappers
+    /// 0/2/3 e MMC1; ver `ines::validar_mapper`). Fora disso, erro
+    /// claro. O espelhamento segue o
+    /// cabeçalho, exceto quando o perfil resolvido manda outra coisa
+    /// (Antarctic Adventure: vertical pela placa KONAMI-NROM-128).
     pub fn novo(rom: &Rom) -> Result<Oraculo, String> {
-        if rom.cabecalho.mapper != 0 {
-            return Err(format!(
-                "oraculo: mapper {} nao suportado (so mapper 0/NROM)",
-                rom.cabecalho.mapper
-            ));
-        }
-        if rom.prg.len() != 16 * 1024 && rom.prg.len() != 32 * 1024 {
-            return Err(format!(
-                "oraculo: PRG de {} bytes nao suportada (esperado 16 ou 32 KiB)",
-                rom.prg.len()
-            ));
-        }
-        if !rom.chr.is_empty() && rom.chr.len() != 8 * 1024 {
-            return Err(format!(
-                "oraculo: CHR de {} bytes nao suportada (esperado 0 = CHR RAM ou 8 KiB)",
-                rom.chr.len()
-            ));
-        }
+        Self::novo_com_perfil(rom, &perfil::resolver_automatico(rom))
+    }
+
+    /// Oráculo com perfil resolvido explícito: o espelhamento é o do
+    /// perfil, o mesmo que o gerador usa — uma decisão só, declarada.
+    pub fn novo_com_perfil(rom: &Rom, resolvido: &perfil::Resolvido) -> Result<Oraculo, String> {
+        ines::validar_mapper(rom).map_err(|erro| format!("oraculo: {erro}"))?;
         let mut oraculo = Oraculo {
             prg: rom.prg.clone(),
+            mapper: Mapper::novo(rom),
             ram: Box::new([0; 2048]),
             prg_ram: Box::new([0; 8192]),
-            ppu: Ppu::novo(rom),
+            ppu: Ppu::novo(rom, resolvido.perfil.espelhamento.resolver(rom)),
             apu: Apu::novo(),
             joypads: Joypads::novo(),
             pc: 0,
@@ -1010,6 +1174,7 @@ impl Oraculo {
             ciclos_cpu_total: 0,
             dma_pendente: 0,
         };
+        oraculo.mapper.sincronizar_chr(&mut oraculo.ppu);
         oraculo.pc = oraculo.vetor(0xfffc);
         // ~7 ciclos do reset: o relógio anda, mas eles não entram no
         // `ciclos_cpu_no_quadro` do quadro 0.
@@ -1040,7 +1205,32 @@ impl Oraculo {
     pub fn controle_ppu(&self) -> u8 { self.ppu.controle }
     pub fn mascara_ppu(&self) -> u8 { self.ppu.mascara }
     pub fn nametables(&self) -> &[u8] { &self.ppu.nametables }
+    /// CHR inteira (todos os bancos) ou CHR RAM.
     pub fn chr(&self) -> &[u8] { &self.ppu.chr }
+    /// CHR visivel de 8 KiB (bancos de 4 KiB mapeados), para renderizar.
+    pub fn chr_visivel(&self) -> Vec<u8> {
+        let mut visivel = Vec::with_capacity(8192);
+        visivel.extend_from_slice(&self.ppu.chr[self.ppu.chr_desloc_baixo..self.ppu.chr_desloc_baixo + 4096]);
+        visivel.extend_from_slice(&self.ppu.chr[self.ppu.chr_desloc_alto..self.ppu.chr_desloc_alto + 4096]);
+        visivel
+    }
+    /// Banco fisico de PRG mapeado num endereco da CPU (>= $8000).
+    pub fn banco_prg_em(&self, endereco: u16) -> Option<u16> {
+        if endereco < 0x8000 {
+            None
+        } else if endereco < 0xc000 {
+            Some(self.mapper.prg_baixo as u16)
+        } else {
+            Some(self.mapper.prg_alto as u16)
+        }
+    }
+    pub fn bancos_prg(&self) -> (u16, u16) {
+        (self.mapper.prg_baixo as u16, self.mapper.prg_alto as u16)
+    }
+    pub fn bancos_chr_4k(&self) -> (u16, u16) {
+        (self.mapper.chr_baixo_4k as u16, self.mapper.chr_alto_4k as u16)
+    }
+    pub fn mapper_tipo(&self) -> u16 { self.mapper.tipo }
     pub fn loopy_v(&self) -> u16 { self.ppu.v }
     pub fn loopy_t(&self) -> u16 { self.ppu.t }
     pub fn loopy_x(&self) -> u8 { self.ppu.x }
@@ -1048,6 +1238,18 @@ impl Oraculo {
     /// Posição corrente da PPU: (scanline 0..=261, dot 0..=340).
     pub fn posicao_ppu(&self) -> (u16, u16) {
         (self.ppu.scanline, self.ppu.dot)
+    }
+
+    /// Liga/desliga o canal lateral de eventos de apresentacao
+    /// (etapa 12). Desligado, custo zero e diferencial intacto.
+    pub fn ativar_eventos_apresentacao(&mut self, ativar: bool) {
+        self.ppu.coletar_eventos = ativar;
+        if !ativar {
+            self.ppu.eventos_apresentacao.clear();
+        }
+    }
+    pub fn tomar_eventos_apresentacao(&mut self) -> Vec<EventoApresentacao> {
+        std::mem::take(&mut self.ppu.eventos_apresentacao)
     }
 
     pub fn pc(&self) -> u16 {
@@ -1180,17 +1382,43 @@ impl Oraculo {
             }
             0x4018..=0x5fff => {}
             0x6000..=0x7fff => self.prg_ram[(endereco - 0x6000) as usize] = valor,
-            _ => {} // ROM: escrita ignorada
+            _ => {
+                // $8000-$FFFF: registrador de mapper (1/2/3) ou nada (0).
+                if self.mapper.tipo != 0 {
+                    let byte_rom = self.ler_prg(endereco);
+                    // Empréstimo dividido: mapper e ppu são campos
+                    // distintos, mas o borrow checker precisa ver.
+                    let efetivo = {
+                        let mapper = &mut self.mapper;
+                        let ppu = &mut self.ppu;
+                        mapper.escrever(ppu, endereco, valor, byte_rom)
+                    };
+                    self.efeitos.push(Efeito::EscritaMapper {
+                        endereco,
+                        valor: efetivo,
+                    });
+                    if self.ppu.coletar_eventos {
+                        let (baixo, alto) = self.bancos_chr_4k();
+                        self.ppu.eventos_apresentacao.push(
+                            EventoApresentacao::TrocaBancoChr {
+                                baixo_4k: baixo,
+                                alto_4k: alto,
+                                scanline: self.ppu.scanline,
+                            },
+                        );
+                    }
+                }
+            }
         }
     }
 
     fn ler_prg(&self, endereco: u16) -> u8 {
-        let deslocamento = (endereco - 0x8000) as usize;
-        if self.prg.len() == 16 * 1024 {
-            self.prg[deslocamento & 0x3fff]
+        let banco = if endereco < 0xc000 {
+            self.mapper.prg_baixo
         } else {
-            self.prg[deslocamento]
-        }
+            self.mapper.prg_alto
+        };
+        self.prg[banco * 16 * 1024 + (endereco as usize & 0x3fff)]
     }
 
     /// Leitura sem efeito colateral nem registro (busca de opcode, fonte
@@ -1308,6 +1536,8 @@ impl Oraculo {
             sp,
             p,
             ciclos_cpu_no_quadro: ciclos,
+            bancos_prg: self.bancos_prg(),
+            bancos_chr_4k: self.bancos_chr_4k(),
         }
     }
 
@@ -1499,6 +1729,15 @@ impl Oraculo {
         };
         self.trace.executados.insert(endereco_instrucao);
         *self.trace.contagem.entry(endereco_instrucao).or_insert(0) += 1;
+        if let Some(banco) = self.banco_prg_em(endereco_instrucao) {
+            let canonico = if self.prg.len() == 16 * 1024 && matches!(self.mapper.tipo, 0 | 3) {
+                endereco_instrucao | 0x4000
+            } else {
+                endereco_instrucao
+            };
+            self.trace.executados_banco.insert((banco, canonico));
+            *self.trace.contagem_banco.entry((banco, canonico)).or_insert(0) += 1;
+        }
         self.trace.total_instrucoes += 1;
 
         let seguinte = self.pc.wrapping_add(instrucao.tamanho as u16);
@@ -1551,6 +1790,20 @@ impl Oraculo {
                         .entry(endereco_instrucao)
                         .or_default()
                         .insert(alvo);
+                    if let Some(banco) = self.banco_prg_em(endereco_instrucao) {
+                        let canonico = if self.prg.len() == 16 * 1024
+                            && matches!(self.mapper.tipo, 0 | 3)
+                        {
+                            endereco_instrucao | 0x4000
+                        } else {
+                            endereco_instrucao
+                        };
+                        self.trace
+                            .saltos_indiretos_banco
+                            .entry((banco, canonico))
+                            .or_default()
+                            .insert(alvo);
+                    }
                 }
                 self.pc = alvo;
             }

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "descobrir"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "ines",
  "mos6502",
@@ -12,23 +12,25 @@ dependencies = [
 
 [[package]]
 name = "gerar"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "descobrir",
  "ines",
  "ir",
  "mos6502",
+ "perfil",
+ "rede_neural",
  "semantica",
  "sm83",
 ]
 
 [[package]]
 name = "ines"
-version = "0.5.5"
+version = "0.6.0"
 
 [[package]]
 name = "ir"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "descobrir",
  "mos6502",
@@ -36,28 +38,42 @@ dependencies = [
 
 [[package]]
 name = "mos6502"
-version = "0.5.5"
+version = "0.6.0"
 
 [[package]]
 name = "nes2gbc"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "descobrir",
  "gerar",
  "ines",
  "mos6502",
+ "perfil",
+ "rede_neural",
  "semantica",
 ]
 
 [[package]]
+name = "perfil"
+version = "0.6.0"
+dependencies = [
+ "ines",
+]
+
+[[package]]
+name = "rede_neural"
+version = "0.6.0"
+
+[[package]]
 name = "semantica"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "descobrir",
  "ines",
  "mos6502",
+ "perfil",
 ]
 
 [[package]]
 name = "sm83"
-version = "0.5.5"
+version = "0.6.0"

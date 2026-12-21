@@ -39,7 +39,7 @@ acento; comentários e textos com acento normal). GUI Qt 6 em C++.
 ## Compilar e testar
 
 ```bash
-cargo test --workspace          # suíte completa (109 testes na etapa 6)
+cargo test --workspace          # suíte completa (150 testes na etapa 15)
 cargo build --release
 ./ferramentas/compilar-tudo.sh  # núcleo + GUI em dist/ (Linux)
 ```

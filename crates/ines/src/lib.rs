@@ -182,6 +182,79 @@ pub fn analisar(bytes: &[u8]) -> Result<Rom, Erro> {
 /// Nome conhecido de alguns mappers, apenas para relatorio. Mapper
 /// desconhecido continua sendo aceito pelo parser; quem decide se sabe
 /// traduzir e o estagio de descoberta.
+/// Bancos de PRG de 16 KiB.
+pub fn bancos_prg_16k(rom: &Rom) -> usize {
+    rom.prg.len() / (16 * 1024)
+}
+
+/// Bancos de CHR de 8 KiB (0 = CHR RAM).
+pub fn bancos_chr_8k(rom: &Rom) -> usize {
+    rom.chr.len() / (8 * 1024)
+}
+
+/// Escopo de mappers da etapa 8, validado num lugar so para oraculo,
+/// descoberta, elevacao e rebaixamento nao divergirem. Fora do escopo e
+/// erro claro, nunca chute:
+///
+/// - 0 NROM: PRG 16/32 KiB, CHR ROM 8 KiB ou CHR RAM.
+/// - 2 UxROM: PRG 32-256 KiB em bancos de 16 KiB (quantidade potencia
+///   de 2), janela $8000 comutavel + ultimo banco fixo em $C000,
+///   CHR RAM (placas UxROM com CHR ROM nao sao cobertas).
+/// - 3 CNROM: PRG 16/32 KiB, CHR ROM 16-64 KiB em bancos de 8 KiB
+///   (quantidade potencia de 2).
+/// - 1 MMC1: PRG 32-128 KiB em bancos de 16 KiB (potencia de 2),
+///   CHR ROM 8-64 KiB ou CHR RAM. Oraculo/IR nesta etapa; a ROM
+///   gerada ainda nao (ver docs da etapa 8).
+pub fn validar_mapper(rom: &Rom) -> Result<(), String> {
+    let prg = rom.prg.len();
+    let chr = rom.chr.len();
+    let potencia_de_2 = |n: usize| n.is_power_of_two();
+    match rom.cabecalho.mapper {
+        0 => {
+            if prg != 16 * 1024 && prg != 32 * 1024 {
+                return Err(format!("mapper 0/NROM: PRG de {prg} bytes (esperado 16 ou 32 KiB)"));
+            }
+            if chr != 0 && chr != 8 * 1024 {
+                return Err(format!("mapper 0/NROM: CHR de {chr} bytes (esperado 0 = CHR RAM ou 8 KiB)"));
+            }
+        }
+        2 => {
+            if prg % (16 * 1024) != 0 || !(32 * 1024..=256 * 1024).contains(&prg)
+                || !potencia_de_2(bancos_prg_16k(rom)) {
+                return Err(format!("mapper 2/UxROM: PRG de {prg} bytes (esperado 32-256 KiB, bancos de 16 KiB em quantidade potencia de 2)"));
+            }
+            if chr != 0 {
+                return Err(format!("mapper 2/UxROM: CHR ROM de {chr} bytes nao coberta (esperado CHR RAM)"));
+            }
+        }
+        3 => {
+            if prg != 16 * 1024 && prg != 32 * 1024 {
+                return Err(format!("mapper 3/CNROM: PRG de {prg} bytes (esperado 16 ou 32 KiB)"));
+            }
+            if chr % (8 * 1024) != 0 || !(16 * 1024..=64 * 1024).contains(&chr)
+                || !potencia_de_2(bancos_chr_8k(rom)) {
+                return Err(format!("mapper 3/CNROM: CHR de {chr} bytes (esperado 16-64 KiB, bancos de 8 KiB em quantidade potencia de 2)"));
+            }
+        }
+        1 => {
+            if prg % (16 * 1024) != 0 || !(32 * 1024..=128 * 1024).contains(&prg)
+                || !potencia_de_2(bancos_prg_16k(rom)) {
+                return Err(format!("mapper 1/MMC1: PRG de {prg} bytes (esperado 32-128 KiB, bancos de 16 KiB em quantidade potencia de 2)"));
+            }
+            if chr != 0 && (chr % (8 * 1024) != 0 || chr > 64 * 1024) {
+                return Err(format!("mapper 1/MMC1: CHR de {chr} bytes (esperado 0 = CHR RAM ou 8-64 KiB)"));
+            }
+        }
+        mapper => {
+            return Err(format!(
+                "mapper {mapper} ({}) nao suportado (etapa 8 cobre 0/NROM, 2/UxROM, 3/CNROM e 1/MMC1 no oraculo/IR)",
+                nome_mapper(mapper)
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn nome_mapper(mapper: u16) -> &'static str {
     match mapper {
         0 => "NROM",

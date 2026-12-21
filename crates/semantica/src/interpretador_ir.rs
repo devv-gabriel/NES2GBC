@@ -111,9 +111,12 @@ impl MaquinaIr {
             if self.oraculo.quadros_completos() >= alvo {
                 break;
             }
-            let no = *self.programa.no_em(self.pc).ok_or_else(|| {
+            // Identidade por banco (etapa 8): o banco fisico vem do
+            // estado do mapper no barramento compartilhado.
+            let banco = self.oraculo.banco_prg_em(self.pc).unwrap_or(0);
+            let no = *self.programa.no_em_banco(banco, self.pc).ok_or_else(|| {
                 format!(
-                    "PC caiu em ${:04X}, endereco nao elevado na IR \
+                    "PC caiu em {banco}:${:04X}, endereco nao elevado na IR \
                      (cobertura incompleta: trace nao observou este caminho \
                      ou salto dinamico nao resolvido)",
                     self.pc

@@ -23,10 +23,12 @@
 //!   diferencial — ele e validado pelos testes de dispositivo e, quando
 //!   disponivel, contra emulador de referencia externo.
 
+pub mod apresentacao;
 pub mod interpretador_ir;
 pub mod maquina_gbc;
 pub mod ir_semantica;
 pub mod oraculo;
+pub mod roms_sinteticas;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,6 +50,10 @@ pub enum Efeito {
     LerJoypad { porta: u8, valor: u8 },
     /// Escrita no latch do joypad ($4016).
     EscritaJoypad { valor: u8 },
+    /// Escrita em registrador de mapper ($8000-$FFFF nos mappers
+    /// 1/2/3; valor ja com conflito de barramento aplicado onde a
+    /// placa tem conflito — UxROM/CNROM).
+    EscritaMapper { endereco: u16, valor: u8 },
 }
 
 /// Verdade de referencia de um quadro completo, como o oraculo a produz
@@ -69,6 +75,11 @@ pub struct QuadroReferencia {
     pub sp: u8,
     pub p: u8,
     pub ciclos_cpu_no_quadro: u64,
+    /// Bancos fisicos de PRG mapeados em $8000/$C000 no fechamento
+    /// (etapa 8: o diferencial prova tambem o estado do mapper).
+    pub bancos_prg: (u16, u16),
+    /// Bancos fisicos de CHR de 4 KiB mapeados em $0000/$1000 da PPU.
+    pub bancos_chr_4k: (u16, u16),
 }
 
 /// Trace acumulado de uma execucao do oraculo: o que de fato executou.
@@ -84,6 +95,13 @@ pub struct Trace {
     pub saltos_indiretos: BTreeMap<u16, BTreeSet<u16>>,
     pub total_instrucoes: u64,
     pub total_quadros: u64,
+    /// Etapa 8: executados qualificados por banco fisico
+    /// (banco, endereco canonico). E a identidade real do codigo nos
+    /// mappers com troca de banco; os campos so-endereco acima ficam
+    /// para relatorios antigos.
+    pub executados_banco: BTreeSet<(u16, u16)>,
+    pub contagem_banco: BTreeMap<(u16, u16), u64>,
+    pub saltos_indiretos_banco: BTreeMap<(u16, u16), BTreeSet<u16>>,
 }
 
 /// Botoes do joypad 1, nos bits da ordem de leitura do NES.

@@ -111,7 +111,8 @@ fn video_paleta_nametable_e_oam() {
         // $2006 = $3F00; $2007 = $0F, $16 (fundo e cor 1)
         (0xc005, &[0xa9, 0x3f, 0x8d, 0x06, 0x20, 0xa9, 0x00, 0x8d, 0x06, 0x20]),
         (0xc00f, &[0xa9, 0x0f, 0x8d, 0x07, 0x20, 0xa9, 0x16, 0x8d, 0x07, 0x20]),
-        // $2006 = $2146 (tile 6,10: canto do corte); $2007 = $24
+        // $2006 = $2146 (tile 6,10; cena estatica, corte centrado
+        // Y0=6 da etapa 15: linha 4 do mapa do GBC); $2007 = $24
         (0xc019, &[0xa9, 0x21, 0x8d, 0x06, 0x20, 0xa9, 0x46, 0x8d, 0x06, 0x20]),
         (0xc023, &[0xa9, 0x24, 0x8d, 0x07, 0x20]),
         // $2006 = $23D1; $2007 = atributo $40 (paleta 1 no quadrante do tile 6,10)
@@ -147,15 +148,16 @@ fn video_paleta_nametable_e_oam() {
     for _ in 0..2_000 {
         simulador.passo().unwrap();
     }
-    assert_eq!(simulador.ler(0x9800), 0x24, "tile no mapa do GBC");
+    assert_eq!(simulador.ler(0x9880), 0x24, "tile no mapa do GBC");
     // Atributo no banco 1 da VRAM: paleta 1.
     simulador.escrever(0xff4f, 1);
-    assert_eq!(simulador.ler(0x9800) & 0x07, 1, "atributo/paleta");
+    assert_eq!(simulador.ler(0x9880) & 0x07, 1, "atributo/paleta");
     simulador.escrever(0xff4f, 0);
     // Tile convertido: linha 0 = plano0 $FF, plano1 $00.
     assert_eq!(simulador.ler(0x8000 + 0x24 * 16), 0xff);
     assert_eq!(simulador.ler(0x8000 + 0x24 * 16 + 1), 0x00);
-    // OAM convertida com corte: Y=100-63, X=78-40, tile=5. Leitura de OAM so e
+    // OAM convertida com corte centrado (etapa 15): Y=100-31,
+    // X=78-40, tile=5. Leitura de OAM so e
     // valida fora dos modos 2/3: avanca ate o VBlank, como no hardware.
     for _ in 0..200_000 {
         if simulador.ler(0xff44) >= 144 {
@@ -166,7 +168,7 @@ fn video_paleta_nametable_e_oam() {
     for _ in 0..2_000 {
         simulador.passo().unwrap();
     }
-    assert_eq!(simulador.ler(0xfe00), 37);
+    assert_eq!(simulador.ler(0xfe00), 69);
     assert_eq!(simulador.ler(0xfe01), 38);
     assert_eq!(simulador.ler(0xfe02), 5);
     // LCDC com BG e sprites ligados.
@@ -594,11 +596,12 @@ fn oam_seleciona_sprites_visiveis_alem_do_indice_40() {
         for _ in 0..2_000 {
             simulador.passo().unwrap();
         }
-        if simulador.ler(0xfe00) == 37 {
+        if simulador.ler(0xfe00) == 69 {
             break;
         }
     }
-    assert_eq!(simulador.ler(0xfe00), 37, "Y do sprite visivel selecionado");
+    // Cena estatica sem rolagem: corte centrado (etapa 15), Y=100-31.
+    assert_eq!(simulador.ler(0xfe00), 69, "Y do sprite visivel selecionado");
     assert_eq!(simulador.ler(0xfe01), 38, "X do sprite visivel selecionado");
     assert_eq!(simulador.ler(0xfe02), 5, "tile do sprite visivel selecionado");
 }

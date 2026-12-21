@@ -130,7 +130,7 @@ Quatro camadas, nenhuma substituindo a outra:
 
 1. **Diferencial IR × oráculo** quadro a quadro (1.800 quadros,
    0 divergências no roteiro de referência).
-2. **Suíte do workspace** (109 testes): flags exaustivas de
+2. **Suíte do workspace** (150 testes na etapa 15; 114 na etapa 8): flags exaustivas de
    ADC/SBC/CMP, descoberta, elevação, máquina GBC, integração.
 3. **Emulador externo fiel** (PyBoy modo CGB): título, Start,
    partida, HUD, som capturado, soak de 36.000 quadros, desempenho
@@ -161,6 +161,9 @@ e o runtime genérico de registradores.
   política explícita escolhida com capturas comparativas.
 - Sprites 64→40, temporização fina (splits, IRQ de mapper) e teto
   de velocidade do código rebaixado são limites reais, medidos a
-  cada etapa — hoje a partida está a ~49/s contra 60,1/s do NES.
-- Só mapper 0 hoje. MMC1/MMC3 são etapas futuras declaradas, não
-  suporte existente.
+  cada etapa — hoje a partida do Antarctic está a 48,62/s pelo
+  método reconstruído contra 60,1/s do NES.
+- Mappers gerando `.gbc` (desde a etapa 8, estado atual etapa 15): 0/NROM, 2/UxROM (só CHR RAM) e
+  3/CNROM, provados com ROMs sintéticas; identidade da IR é por
+  banco físico. MMC1 tem oráculo/descoberta/IR provados, sem
+  rebaixamento ainda; MMC3 é etapa futura declarada.

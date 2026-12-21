@@ -74,8 +74,6 @@ fn main() {
     let mut vblank_fila: BTreeMap<u8, u64> = BTreeMap::new();
     let mut vblank_em_nmi = 0u64;
     let endereco_vblank = resultado.rotulos_runtime.get("rotina_vblank").copied().unwrap_or(0);
-    let mut escritores: BTreeMap<u16, u64> = BTreeMap::new();
-    let mut quadro_anterior = quadro(&sim);
     let mut total: u64 = 0;
     let mut quadros_contados: u32 = 0;
     let mut lo_anterior = sim.ler(0xc81a);
@@ -94,7 +92,6 @@ fn main() {
             quadros_contados += lo_agora.wrapping_sub(lo_anterior) as u32;
             lo_anterior = lo_agora;
         }
-        let _ = quadro_anterior;
         if pc >= 0x4000 && pc < 0x8000 {
             let banco = sim.banco_rom_atual() as u8;
             let indice = mapa_codigo.partition_point(|(b, e, _)| (*b, *e) <= (banco, pc));
@@ -133,9 +130,6 @@ fn main() {
         }
     }
     println!("ly={} lcdc={:02x}", sim.ler(0xff44), sim.ler(0xff40));
-    let mut esc: Vec<(u16, u64)> = escritores.into_iter().collect();
-    esc.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    for (pc, n) in esc.iter().take(10) { println!("escreve QUADRO pc={:#06x} x{}", pc, n); }
     println!("vblank: pendente={vblank_pendente:?} fila={vblank_fila:?} em_nmi={vblank_em_nmi}");
     let mut nos: Vec<(u16, u64)> = por_no.into_iter().collect();
     nos.sort_by_key(|(_, c)| std::cmp::Reverse(*c));

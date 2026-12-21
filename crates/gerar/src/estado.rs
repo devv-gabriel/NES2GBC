@@ -8,6 +8,11 @@
 
 //! Mapa de memoria do runtime no GBC.
 //!
+//! Algumas constantes documentam o mapa inteiro (enderecos reservados
+//! ou de diagnostico) mesmo sem uso no codigo gerado atual; ficam
+//! como registro do layout, nao como codigo morto esquecido.
+#![allow(dead_code)]
+//!
 //! A RAM do NES (2 KiB) fica em $C000-$C7FF: o endereco so muda no byte
 //! alto, como previa a arquitetura. O estado da CPU 6502 e os sombreados
 //! (shadows) da PPU ficam logo acima, fora do alcance do jogo.
@@ -28,6 +33,7 @@ pub const BANCO_CODIGO: u16 = 0xff8b; // HRAM: ldh custa 12, ld absoluto 16 // b
 /// e bit6 = dentro do tick (etapa 5, so com tick desacoplado). Um
 /// byte so para a fronteira custar uma leitura quando nada pende.
 pub const NMI_PENDENTE: u16 = 0xff80;
+pub const SPRITE0_CONDICAO: u16 = 0xff81; // 0=desconhecida 1=hit possivel 2=impossivel
 pub const PPU_CTRL: u16 = 0xc80b;
 pub const PPU_MASCARA: u16 = 0xc80c;
 pub const PPU_ESTADO: u16 = 0xff9a; // HRAM: leitura $2002 quente usa ldh; bit7 vblank travado ate ler
@@ -112,10 +118,27 @@ pub const ESTADO_PC: u16 = 0xcb40; // u16, PC do NES da instrucao atual (diagnos
 /// "so rolagem mudou".
 pub const HUD_ATIVO: u16 = 0xcb29;
 pub const HUD_APRESENTADO: u16 = 0xcb2a;
+/// Assinatura da conversao que esta em OAM_BUFFER_GBC: modo
+/// (0=sem faixa, 1=titulo/faixa 9, 2=HUD) | (PPU_CTRL & 0x28).
+/// 0xFF = buffer nao reflete OAM_NES (DMA que copiou, escrita
+/// $2004, boot). Com a assinatura igual, o DMA compara a fonte
+/// com a sombra byte a byte (exato, sem hash) e pula copia e
+/// conversao se identica. aplicar_video forca aplicar_oam
+/// quando a assinatura atual difere, mesmo sem bit4: a faixa
+/// pode ligar/desligar na ISR de VBlank sem passar pelo DMA.
+pub const OAM_ASSINATURA: u16 = 0xcb2c;
+/// Parametros da conversao de OAM decididos uma vez por chamada
+/// (etapa 11): um unico laco parametrizado substitui as seis
+/// variantes especializadas e libera banco 0 para a faixa e para
+/// a OAM incremental exata. $CB2B/$CB2D/$CB4A estavam livres.
+pub const OAM_Y_MIN: u16 = 0xcb2b;
+pub const OAM_Y_MAX: u16 = 0xcb2d;
+pub const OAM_DESLOCAMENTO_Y: u16 = 0xcb4a;
 /// Buffers da faixa (3 linhas de 32 tiles, so 20 usados por linha):
 /// tiles na WRAM fixa depois do buffer da janela ($CC00+608=$CE60,
 /// 96 bytes ate $CEE0, antes do buffer de OAM em $CF00) e atributos
 /// no banco 3 depois dos atributos da janela ($D000+608=$D260).
+pub const ROLAGEM_T_CACHE: u16 = 0xce60; // 3 bytes: ultimo t/x fino sincronizado
 pub const HUD_BUFFER: u16 = 0xce80; // 96 bytes, fonte do GDMA do HUD
 pub const HUD_ATRIBUTOS: u16 = 0xd280; // 96 bytes no banco 3 da WRAM
 /// Sprite 0 virtual: leituras de $2002 desde o VBlank contam como
@@ -162,6 +185,34 @@ pub const TELA_APAGADA: u16 = 0xcb3e; // apresentacao forcou backdrop
 /// a faixa), e quantas decisoes seguidas falharam (histerese contra
 /// amostragem).
 pub const FAIXA_LINHA: u16 = 0xff8e; // 3 = HUD (3-5), 9 = logo (9-11)
+/// Profundidade de JSR com retorno nativo (etapa 7): o JSR rebaixado
+/// empilha o retorno-1 do NES e faz CALL nativo; o RTS confere o par
+/// desempilhado da pilha emulada contra o empilhado e so entao RET.
+/// Profundidade 0 = RTS sem JSR correspondente (truque de RTS no
+/// nivel principal): caminho antigo pelo despachante, sem tocar a
+/// pilha nativa. HRAM livre entre FAIXA_LINHA e a rotina de DMA.
+pub const PROFUNDIDADE_JSR: u16 = 0xff8f;
+/// Pilhas paralelas do retorno nativo do JSR (etapa 7), indexadas
+/// pela profundidade (1..=40): banco do chamador e retorno nativo
+/// entre bancos. O retorno-1 esperado do NES fica no quadro nativo
+/// empilhado pelo JSR rebaixado e e conferido pelo RTS. Banco e
+/// retorno nativo ficam na WRAM, nao na pilha nativa: a pilha em
+/// HRAM tem ~94 bytes e quadros maiores por nivel estouravam sobre
+/// as variaveis da HRAM (medido: SP $FF7E numa variante descartada).
+pub const PILHA_JSR_RESERVA: u16 = 0xca20; // reserva livre de 80 bytes
+pub const BANCO_PILHA_JSR: u16 = 0xca70; // 40 slots u8
+pub const RETORNO_PILHA_JSR: u16 = 0xca98; // 40 slots u16
+pub const CHAMAR_BANCO_TEMP: u16 = 0xcae8; // banco destino (di/ei)
+/// Snapshot da pilha nativa nas fronteiras limpas (etapa 11): o
+/// truque PLA/PLA/RTS dentro do manipulador de NMI abandona quadros
+/// nativos de JSR; sem reconciliar, cada quadro vazava 4 bytes de SP
+/// ate invadir a HRAM e matar a ROM (soak: parada em 14.401). O RTI e
+/// o fim do tick restauram PROF/SP do snapshot da entrada.
+pub const PROF_NMI: u16 = 0xcaed;
+pub const SP_NMI: u16 = 0xcaee; // u16
+pub const PROF_TICK: u16 = 0xcaf0;
+pub const SP_TICK: u16 = 0xcaf1; // u16
+pub const CHAMAR_DESTINO_TEMP: u16 = 0xcae9; // destino u16 (di/ei)
 pub const FAIXA_FALHAS: u16 = 0xcb3f;
 pub const FAIXA_FISICA: u16 = 0xc840;
 pub const FAIXA_PADRAO: u16 = 0xc841; // ctrl bit4 na decisao (0/0x10)
@@ -170,10 +221,30 @@ pub const FAIXA_Y0: u16 = 0xc844;
 pub const FAIXA_SUJO: u16 = 0xc845; // conteudo da faixa difere do cache
 pub const FAIXA_CONTA_SUJA: u16 = 0xc846; // linhas candidatas mudaram: recontar
 pub const FAIXA_LINHA_SUJA: u16 = 0xc847; // bits0-2: linha da faixa mudou no cache
-pub const FAIXA_CONTEUDO_SUJO: u16 = 0xc848; // escrita nas linhas fonte da faixa
+/// Mascara de linhas fonte escritas desde a ultima comparacao
+/// (etapa 11): bits0-2 = linhas 3-5 (HUD), bits3-5 = linhas 9-11
+/// (logo), bit6 = area de atributos (todas as linhas do sabor).
+/// Tudo = 0x7f (boot, ctrl, paleta, lote, retrava). copiar_hud
+/// compara so as linhas da mascara do sabor ativo e consome so
+/// esses bits (os do outro sabor ficam para quando ele voltar;
+/// a retrava marca tudo de qualquer forma).
+pub const FAIXA_CONTEUDO_SUJO: u16 = 0xc848;
 /// Rascunho da renderizacao da faixa (WRAM fixa livre entre a paleta
 /// $C820+32 e a OAM $C900): 16 pedacos comprimidos de 5 bits e os 60
 /// atributos de destino antes de irem para HUD_ATRIBUTOS.
+/// Lote de VRAM (etapa 10): fusao dos lacos de upload do jogo
+/// (preencher/copiar para $2007) numa rotina em bloco.
+/// Linhas da faixa cujo opaco precisa ser refeito na linha toda
+/// (etapa 11, bits0-2): paleta, atributo, assinatura, layout ou
+/// retrava mudaram depois da ultima aplicacao inteira da linha.
+/// Nao e o bit3 do FAIXA_PENDENTE: a ISR consome o bit3 ao
+/// transferir mapa/atributos mesmo quando copiar_hud retornou
+/// cedo (paleta nova, conteudo igual), entao ele nao prova que o
+/// opaco foi refeito. $C84F estava livre (entre LOTE_MODO $C84E
+/// e FAIXA_RASCUNHO $C850); nasce zerada, o boot marca 7.
+pub const FAIXA_OPACO_FORCA: u16 = 0xc84f;
+pub const LOTE_RESTANTE: u16 = 0xc84d; // bytes restantes (0 = 256 no inicio)
+pub const LOTE_MODO: u16 = 0xc84e; // 0 = preencher, 1 = copiar da RAM
 pub const FAIXA_RASCUNHO: u16 = 0xc850; // 16 bytes (plano0 8 + plano1 8)
 pub const FAIXA_ATRIBUTOS_RASCUNHO: u16 = 0xc860; // 60 bytes
 /// Tiles comprimidos da faixa: 60 tiles de 16 bytes no banco 4 da
@@ -297,6 +368,19 @@ pub const FAIXA_LAYOUT_TEMP: u16 = 0xc8b4; // rascunho do layout (4 bytes)
 /// tile de destino (20 bytes), no banco 4 depois do cache da faixa.
 pub const FAIXA_COLUNAS: u16 = 0xd440;
 pub const FAIXA_ATRIBUTO_COLUNA: u16 = 0xd460;
+/// Cache de grupo da faixa (etapa 10): 12 grupos (3 linhas x 4)
+/// x 8 bytes (7 tiles fonte + padrao CHR) no banco 4. Grupo com
+/// os mesmos tiles e padrao nao re-renderiza: o render de um
+/// grupo custava ~10,6 mil T e a linha suja re-renderizava os
+/// 4 grupos mesmo mudando um digito so.
+pub const FAIXA_GRUPO_CACHE: u16 = 0xd480;
+/// Grupos renderizados nesta chamada de copiar_hud (etapa 11):
+/// 3 bytes no banco 4 depois do cache de grupo, um por linha,
+/// bits0-3 = grupos com cache-miss (render32 marca os 4). O
+/// opaco so itera esses grupos, salvo linha forcada em
+/// FAIXA_OPACO_FORCA. Zerada no inicio de cada render, entao o
+/// lixo de boot do banco 4 nao importa.
+pub const FAIXA_GRUPOS_RENDERIZADOS: u16 = 0xd4e0;
 /// Rascunho do orcamento da ISR de apresentacao (adiamentos).
 pub const APRESENTAR_ORCAMENTO: u16 = 0xc8b8;
 pub const PALETA_BYTE: u16 = 0xc8b9; // rascunho da ISR de paletas
@@ -306,3 +390,22 @@ pub const PALETA_BIT: u16 = 0xc8ba;
 /// (o laco por slot empurrava o GDMA seguinte para o modo 3).
 pub const PALETA_RGB_SOMBRA: u16 = 0xc8c0;
 pub const PALETA_SLOT_ORIGINAL: u16 = 0xc8bb;
+
+/// Etapa 8 (mappers): estado do mapper na ROM gerada. Regiao livre
+/// $C8BC-$C8BF (entre PALETA_SLOT_ORIGINAL $C8BB e PALETA_RGB_SOMBRA
+/// $C8C0); nasce zerada na limpeza da WRAM do boot.
+/// Banco PRG comutavel corrente do UxROM (indice fisico 0..n-1).
+pub const MAPPER_BANCO_PRG: u16 = 0xc8bc;
+/// Banco CHR de 8 KiB corrente do CNROM.
+pub const MAPPER_BANCO_CHR: u16 = 0xc8bd;
+/// LCDC salvo durante a reconversao CHR do CNROM.
+pub const MAPPER_LCDC_SALVO: u16 = 0xc8be;
+/// Cinza (bit 0) + enfase de cor (bits 5-7) vigentes do $2001
+/// (etapa 13): $C8BF estava livre, entre MAPPER_LCDC_SALVO e a
+/// sombra RGB555; nasce zerado na limpeza da WRAM do boot.
+pub const PALETA_ENFASE: u16 = 0xc8bf;
+/// Linhas a comparar nesta chamada de copiar_hud (etapa 11,
+/// bits0-2), derivadas de FAIXA_CONTEUDO_SUJO pelo sabor ativo.
+/// $CB4E estava livre (entre TICKS_AUDIO_PENDENTES $CB4D e
+/// LATCH_TRIANGULO $CB4F); nasce zerada na limpeza da WRAM.
+pub const FAIXA_COMPARA_MASCARA: u16 = 0xcb4e;

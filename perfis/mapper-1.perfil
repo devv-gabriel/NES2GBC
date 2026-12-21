@@ -1,0 +1,3 @@
+# Perfil do mapper 1 (mmc1): herda o padrao generico nesta etapa.
+nome = mapper-1-mmc1
+limite = MMC1: oraculo, descoberta e IR provados; ROM .gbc ainda nao gerada

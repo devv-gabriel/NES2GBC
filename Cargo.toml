@@ -9,12 +9,14 @@ members = [
     "crates/cli",
     "crates/gerar",
     "crates/semantica",
+    "crates/perfil",
+    "crates/rede_neural",
 ]
 
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
-version = "0.5.5"
+version = "0.6.0"
 
 [profile.release]
 lto = true

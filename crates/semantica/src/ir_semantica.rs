@@ -17,11 +17,13 @@
 //!    como opcode oficial é erro declarado de [`elevar`], porque um programa
 //!    elevado incompleto fingindo estar completo seria pior que nenhum.
 //!
-//! No NROM de 16 KiB, $8000-$BFFF é espelho de $C000-$FFFF. Os endereços dos
-//! nós são canônicos (janela alta), como em `descobrir`; os operandos de
-//! salto/chamada guardam o endereço exatamente como escrito no ROM, para o
-//! interpretador reproduzir o PC (e os endereços de retorno na pilha) que a
-//! CPU real veria ao executar pela janela espelhada.
+//! No NROM/CNROM de 16 KiB, $8000-$BFFF é espelho de $C000-$FFFF e os
+//! endereços dos nós são canônicos (janela alta). Etapa 8: a identidade
+//! do nó é (banco físico, endereço) — o mesmo $8000 em bancos UxROM/MMC1
+//! diferentes são nós diferentes. Os operandos de salto/chamada guardam o
+//! endereço exatamente como escrito no ROM, para o interpretador
+//! reproduzir o PC (e os endereços de retorno na pilha) da CPU real; o
+//! banco corrente vem do estado do mapper no barramento.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -404,6 +406,9 @@ pub enum EfeitoClassificado {
     /// Endereço calculado em execução (indexado/indireto) que pode cair num
     /// registrador de dispositivo: o efeito só se sabe executando.
     AcessoDinamico,
+    /// Escrita em registrador de mapper ($8000-$FFFF, mappers 1/2/3):
+    /// troca banco de PRG/CHR ou alimenta o serial do MMC1.
+    EscritaMapper,
     Nenhum,
 }
 
@@ -427,6 +432,7 @@ impl EfeitoClassificado {
             Self::AcessoDinamico => {
                 "acesso dinâmico que pode cair em registrador de dispositivo".to_string()
             }
+            Self::EscritaMapper => "escrever no registrador do mapper (troca de banco)".to_string(),
             Self::Nenhum => "nenhum".to_string(),
         }
     }
@@ -519,17 +525,35 @@ fn faixa_toca_dispositivo(base: u16) -> bool {
 /// `LDA $C000,X`) é [`EfeitoClassificado::Nenhum`]; indireto por ponteiro na
 /// página zero pode apontar para qualquer lugar e é sempre dinâmico.
 pub fn classificar_efeito(instrucao: &Instrucao) -> EfeitoClassificado {
+    classificar_efeito_mapper(instrucao, 0)
+}
+
+/// Classificacao ciente do mapper (etapa 8): escrita/RMW em
+/// $8000-$FFFF nos mappers 1/2/3 e registrador de mapper; indexado
+/// cuja faixa alcanca $8000+ escrevendo e dinamico (pode trocar de
+/// banco), nunca "nenhum".
+pub fn classificar_efeito_mapper(instrucao: &Instrucao, mapper: u16) -> EfeitoClassificado {
     let natureza = natureza(instrucao.mnemonico, instrucao.modo);
     if natureza == NaturezaAcesso::SemAcesso {
         return EfeitoClassificado::Nenhum;
     }
+    let escreve = matches!(natureza, NaturezaAcesso::Escrita | NaturezaAcesso::LeituraEscrita);
     match instrucao.modo {
         ModoEndereco::PaginaZero
         | ModoEndereco::PaginaZeroX
         | ModoEndereco::PaginaZeroY => EfeitoClassificado::Nenhum,
-        ModoEndereco::Absoluto => classificar_endereco(instrucao.operando, natureza),
+        ModoEndereco::Absoluto => {
+            if mapper != 0 && escreve && instrucao.operando >= 0x8000 {
+                EfeitoClassificado::EscritaMapper
+            } else {
+                classificar_endereco(instrucao.operando, natureza)
+            }
+        }
         ModoEndereco::AbsolutoX | ModoEndereco::AbsolutoY => {
-            if faixa_toca_dispositivo(instrucao.operando) {
+            let alcanca_mapper = mapper != 0
+                && escreve
+                && (0..=255u16).any(|d| instrucao.operando.wrapping_add(d) >= 0x8000);
+            if faixa_toca_dispositivo(instrucao.operando) || alcanca_mapper {
                 EfeitoClassificado::AcessoDinamico
             } else {
                 EfeitoClassificado::Nenhum
@@ -674,8 +698,13 @@ pub fn operacao_de(endereco: u16, instrucao: &Instrucao) -> Result<Operacao, Str
 
 /// Um nó da IR: uma instrução elevada, com endereço canônico, operação
 /// semântica, efeito classificado e custo base de ciclos.
+/// Identidade de um no/bloco: (banco fisico de PRG, endereco da CPU).
+pub type Identidade = (u16, u16);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoSemantico {
+    /// Banco fisico de PRG (16 KiB) onde este codigo mora.
+    pub banco: u16,
     pub endereco: u16,
     pub operacao: Operacao,
     pub efeito: EfeitoClassificado,
@@ -687,6 +716,10 @@ pub struct NoSemantico {
 }
 
 impl NoSemantico {
+    pub fn identidade(&self) -> Identidade {
+        (self.banco, self.endereco)
+    }
+
     pub fn descrever(&self) -> String {
         format!(
             "${:04X}: {} ; efeito: {}",
@@ -706,9 +739,16 @@ impl NoSemantico {
 /// (endereços canônicos de início de bloco).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlocoSemantico {
+    pub banco: u16,
     pub inicio: u16,
     pub nos: Vec<NoSemantico>,
-    pub sucessores: Vec<(TipoAresta, u16)>,
+    pub sucessores: Vec<(TipoAresta, Identidade)>,
+}
+
+impl BlocoSemantico {
+    pub fn identidade(&self) -> Identidade {
+        (self.banco, self.inicio)
+    }
 }
 
 /// Números da elevação, para o relatório de cobertura. Nada aqui é chute:
@@ -728,7 +768,7 @@ pub struct RelatorioCobertura {
     pub saltos_indiretos_estaticos_nao_resolvidos: usize,
     /// Alvos observados no trace por instrução de salto indireto
     /// (chave canônica; alvos como observados na execução).
-    pub saltos_indiretos_resolvidos_por_trace: BTreeMap<u16, BTreeSet<u16>>,
+    pub saltos_indiretos_resolvidos_por_trace: BTreeMap<Identidade, BTreeSet<u16>>,
     /// Alvos de controle (desvio/salto/chamada/sequência/indireto observado)
     /// fora da PRG ROM, contados por par (origem, alvo) distinto.
     pub alvos_fora_da_rom: usize,
@@ -773,11 +813,15 @@ impl RelatorioCobertura {
 #[derive(Clone, Debug)]
 pub struct ProgramaElevado {
     pub blocos: Vec<BlocoSemantico>,
-    pub mapa: BTreeMap<u16, (usize, usize)>,
+    pub mapa: BTreeMap<Identidade, (usize, usize)>,
     pub relatorio: RelatorioCobertura,
     /// PRG de 16 KiB: $8000-$BFFF é espelho de $C000-$FFFF e a consulta
     /// canoniza para a janela alta.
     pub prg_16k: bool,
+    /// Mapper da ROM (0/1/2/3 no escopo da etapa 8).
+    pub mapper: u16,
+    /// Bancos fisicos de PRG de 16 KiB.
+    pub bancos_prg: usize,
 }
 
 impl ProgramaElevado {
@@ -790,26 +834,44 @@ impl ProgramaElevado {
         }
     }
 
-    pub fn no_em(&self, endereco: u16) -> Option<&NoSemantico> {
-        let (bloco, indice) = self.mapa.get(&self.canonizar(endereco))?;
+    pub fn no_em_banco(&self, banco: u16, endereco: u16) -> Option<&NoSemantico> {
+        let (bloco, indice) = self.mapa.get(&(banco, self.canonizar(endereco)))?;
         self.blocos.get(*bloco)?.nos.get(*indice)
+    }
+
+    /// Consulta so por endereco: inequivoca no NROM/CNROM e na janela
+    /// fixa do UxROM. Na janela comutavel devolve None (banco
+    /// desconhecido sem estado do mapper — use `no_em_banco`).
+    pub fn no_em(&self, endereco: u16) -> Option<&NoSemantico> {
+        let banco = match self.mapper {
+            2 => {
+                if endereco >= 0xc000 {
+                    (self.bancos_prg - 1) as u16
+                } else {
+                    return None;
+                }
+            }
+            1 => return None,
+            _ if self.prg_16k => 0,
+            _ => u16::from(endereco >= 0xc000),
+        };
+        self.no_em_banco(banco, endereco)
     }
 }
 
 /// Alvo constante de `JMP (ponteiro)` com ponteiro na PRG, respeitando o bug
 /// de página do 6502 (byte alto do início da mesma página). Mesmo critério
 /// de `descobrir`; repetido aqui porque aquela função é privada.
-fn alvo_indireto_constante(rom: &ines::Rom, ponteiro: u16) -> Option<u16> {
+fn alvo_indireto_constante(rom: &ines::Rom, no: &NoSemantico, ponteiro: u16) -> Option<u16> {
     if ponteiro < 0x8000 {
         return None;
     }
-    let byte = |endereco: u16| {
-        descobrir::local_de_endereco(rom, endereco)
-            .map(|local| rom.prg[descobrir::deslocamento_prg(local)])
-    };
-    let baixo = byte(ponteiro)?;
+    let origem = Local { banco: no.banco, endereco: no.endereco };
+    let baixo_local = *descobrir::locais_de_alvo(rom, origem, ponteiro).first()?;
+    let baixo = rom.prg[descobrir::deslocamento_prg(baixo_local)];
     let endereco_alto = (ponteiro & 0xff00) | (ponteiro.wrapping_add(1) & 0x00ff);
-    let alto = byte(endereco_alto)?;
+    let alto_local = Local { banco: baixo_local.banco, endereco: endereco_alto };
+    let alto = rom.prg[descobrir::deslocamento_prg(alto_local)];
     Some(u16::from_le_bytes([baixo, alto]))
 }
 
@@ -828,7 +890,7 @@ fn sucessores_do_no(
         ],
         Operacao::Saltar(destino) => vec![(TipoAresta::Salto, destino)],
         Operacao::SaltarIndireto(ponteiro) => {
-            if let Some(alvo) = alvo_indireto_constante(rom, ponteiro) {
+            if let Some(alvo) = alvo_indireto_constante(rom, no, ponteiro) {
                 vec![(TipoAresta::Salto, alvo)]
             } else if let Some(alvos) = alvos_indiretos {
                 alvos.iter().map(|alvo| (TipoAresta::Salto, *alvo)).collect()
@@ -850,43 +912,61 @@ fn sucessores_do_no(
 }
 
 /// Eleva a ROM para a IR semântica: base estática de `descobrir` mais todos
-/// os endereços executados do `trace` (quando fornecido).
+/// os (banco, endereço) executados do `trace` (quando fornecido).
 ///
-/// Erro (nunca chute) quando: a ROM não é mapper 0 / PRG de 16 ou 32 KiB
+/// Erro (nunca chute) quando: a ROM está fora do escopo de mappers
 /// (vindo de `descobrir`), ou o trace contém endereço executado fora da PRG
 /// ROM ou que não decodifica como opcode oficial — nesse caso o programa
 /// elevado estaria incompleto e o chamador precisa saber exatamente onde.
 pub fn elevar(rom: &ines::Rom, trace: Option<&Trace>) -> Result<ProgramaElevado, String> {
     let descoberta = descobrir::descobrir(rom).map_err(|erro| erro.to_string())?;
-    let prg_16k = rom.prg.len() == 16 * 1024;
+    let prg_16k = rom.prg.len() == 16 * 1024 && matches!(rom.cabecalho.mapper, 0 | 3);
+    let mapper = rom.cabecalho.mapper;
 
-    // Instruções por endereço canônico: primeiro a base estática.
-    let mut instrucoes: BTreeMap<u16, Instrucao> = BTreeMap::new();
+    // Instruções por identidade (banco, endereço): primeiro a base estática.
+    let mut instrucoes: BTreeMap<Identidade, Instrucao> = BTreeMap::new();
     for (local, instrucao) in &descoberta.instrucoes {
-        instrucoes.insert(local.endereco, *instrucao);
+        instrucoes.insert((local.banco, local.endereco), *instrucao);
     }
     let mut bytes_codigo: BTreeSet<usize> = descoberta.bytes_codigo.clone();
 
-    // Depois, tudo que o trace executou. Canoniza o espelho NROM-16K do
-    // mesmo jeito que `descobrir` (via `local_de_endereco`).
-    let mut executados_canonicos: BTreeSet<u16> = BTreeSet::new();
-    let mut saltos_resolvidos: BTreeMap<u16, BTreeSet<u16>> = BTreeMap::new();
+    // Depois, tudo que o trace executou, qualificado por banco. Trace
+    // antigo/manual sem banco: deriva do local canônico (só é exato
+    // fora da janela comutável; o oráculo sempre grava o banco).
+    let mut executados: BTreeSet<Identidade> = BTreeSet::new();
+    let mut saltos_resolvidos: BTreeMap<Identidade, BTreeSet<u16>> = BTreeMap::new();
     if let Some(trace) = trace {
         let mut problemas: Vec<String> = Vec::new();
-        for &endereco in &trace.executados {
-            match descobrir::instrucao_em(rom, endereco) {
-                Ok((local, instrucao)) => {
-                    executados_canonicos.insert(local.endereco);
-                    instrucoes.entry(local.endereco).or_insert(instrucao);
+        let mut registrar = |banco: u16, endereco: u16, problemas: &mut Vec<String>| {
+            let canonico = if prg_16k { endereco | 0x4000 } else { endereco };
+            let local = Local { banco, endereco: canonico };
+            if canonico < 0x8000 {
+                problemas.push(format!("${endereco:04X}: fora da PRG ROM"));
+                return;
+            }
+            match descobrir::instrucao_em_local(rom, local) {
+                Ok(instrucao) => {
+                    executados.insert((banco, canonico));
+                    instrucoes.entry((banco, canonico)).or_insert(instrucao);
                     for i in 0..instrucao.tamanho as u16 {
-                        if let Some(parte) =
-                            descobrir::local_de_endereco(rom, local.endereco.wrapping_add(i))
-                        {
+                        if let Some(parte) = descobrir::local_deslocado(rom, local, i) {
                             bytes_codigo.insert(descobrir::deslocamento_prg(parte));
                         }
                     }
                 }
-                Err(erro) => problemas.push(format!("${endereco:04X}: {erro}")),
+                Err(erro) => problemas.push(format!("{banco}:${endereco:04X}: {erro}")),
+            }
+        };
+        if !trace.executados_banco.is_empty() {
+            for &(banco, endereco) in &trace.executados_banco {
+                registrar(banco, endereco, &mut problemas);
+            }
+        } else {
+            for &endereco in &trace.executados {
+                match descobrir::local_de_endereco(rom, endereco) {
+                    Some(local) => registrar(local.banco, endereco, &mut problemas),
+                    None => problemas.push(format!("${endereco:04X}: fora da PRG ROM")),
+                }
             }
         }
         if !problemas.is_empty() {
@@ -898,25 +978,36 @@ pub fn elevar(rom: &ines::Rom, trace: Option<&Trace>) -> Result<ProgramaElevado,
                 problemas.join("; ")
             ));
         }
-        for (endereco, alvos) in &trace.saltos_indiretos {
-            if let Some(local) = descobrir::local_de_endereco(rom, *endereco) {
+        if !trace.saltos_indiretos_banco.is_empty() {
+            for ((banco, endereco), alvos) in &trace.saltos_indiretos_banco {
+                let canonico = if prg_16k { endereco | 0x4000 } else { *endereco };
                 saltos_resolvidos
-                    .entry(local.endereco)
+                    .entry((*banco, canonico))
                     .or_default()
                     .extend(alvos.iter().copied());
+            }
+        } else {
+            for (endereco, alvos) in &trace.saltos_indiretos {
+                if let Some(local) = descobrir::local_de_endereco(rom, *endereco) {
+                    saltos_resolvidos
+                        .entry((local.banco, local.endereco))
+                        .or_default()
+                        .extend(alvos.iter().copied());
+                }
             }
         }
     }
 
     // Nós semânticos.
-    let mut nos: BTreeMap<u16, NoSemantico> = BTreeMap::new();
-    for (endereco, instrucao) in &instrucoes {
+    let mut nos: BTreeMap<Identidade, NoSemantico> = BTreeMap::new();
+    for ((banco, endereco), instrucao) in &instrucoes {
         nos.insert(
-            *endereco,
+            (*banco, *endereco),
             NoSemantico {
+                banco: *banco,
                 endereco: *endereco,
                 operacao: operacao_de(*endereco, instrucao)?,
-                efeito: classificar_efeito(instrucao),
+                efeito: classificar_efeito_mapper(instrucao, mapper),
                 tamanho: instrucao.tamanho,
                 ciclos_base: instrucao.ciclos,
                 ciclo_extra_pagina: instrucao.ciclo_extra_pagina,
@@ -924,66 +1015,83 @@ pub fn elevar(rom: &ines::Rom, trace: Option<&Trace>) -> Result<ProgramaElevado,
         );
     }
 
+    // Identidades de um alvo de controle vindo de um nó (ambiguo na
+    // janela comutável = todos os bancos; sequência = local físico).
+    let identidades_de_alvo = |no: &NoSemantico, tipo: TipoAresta, alvo: u16| -> Vec<Identidade> {
+        let origem = Local { banco: no.banco, endereco: no.endereco };
+        if tipo == TipoAresta::Sequencia {
+            let desloc = alvo.wrapping_sub(no.endereco);
+            descobrir::local_deslocado(rom, origem, desloc)
+                .map(|local| vec![(local.banco, local.endereco)])
+                .unwrap_or_default()
+        } else {
+            descobrir::locais_de_alvo(rom, origem, alvo)
+                .into_iter()
+                .map(|local| (local.banco, local.endereco))
+                .collect()
+        }
+    };
+
     // Líderes de bloco: entradas, funções, alvos de controle elevados,
     // alvos indiretos observados e a instrução após um terminador/chamada.
-    let canonizar = |endereco: u16| -> Option<u16> {
-        descobrir::local_de_endereco(rom, endereco).map(|local: Local| local.endereco)
-    };
-    let mut lideres: BTreeSet<u16> = BTreeSet::new();
+    let mut lideres: BTreeSet<Identidade> = BTreeSet::new();
     for (_, local) in &descoberta.entradas {
-        lideres.insert(local.endereco);
+        lideres.insert((local.banco, local.endereco));
     }
     for local in &descoberta.funcoes {
-        lideres.insert(local.endereco);
+        lideres.insert((local.banco, local.endereco));
     }
-    let mut alvos_fora: BTreeSet<(u16, u16)> = BTreeSet::new();
+    let mut alvos_fora: BTreeSet<(Identidade, u16)> = BTreeSet::new();
     for no in nos.values() {
-        let alvos = saltos_resolvidos.get(&no.endereco);
+        let alvos = saltos_resolvidos.get(&no.identidade());
         for (tipo, alvo) in sucessores_do_no(rom, no, alvos) {
-            match canonizar(alvo) {
-                Some(canonico) => {
-                    let abre_bloco = tipo != TipoAresta::Sequencia
-                        || matches!(no.operacao, Operacao::Chamar(_));
-                    if abre_bloco && nos.contains_key(&canonico) {
-                        lideres.insert(canonico);
-                    }
-                }
-                None => {
-                    alvos_fora.insert((no.endereco, alvo));
+            let identidades = identidades_de_alvo(no, tipo, alvo);
+            if identidades.is_empty() {
+                alvos_fora.insert((no.identidade(), alvo));
+            }
+            for identidade in identidades {
+                let abre_bloco = tipo != TipoAresta::Sequencia
+                    || matches!(no.operacao, Operacao::Chamar(_));
+                if abre_bloco && nos.contains_key(&identidade) {
+                    lideres.insert(identidade);
                 }
             }
         }
         if no.operacao.eh_terminadora() || matches!(no.operacao, Operacao::Chamar(_)) {
-            // A continuação (PC+tamanho; PC+2 no BRK) abre bloco se elevada.
             let continuacao = if matches!(no.operacao, Operacao::Interromper) {
                 no.endereco.wrapping_add(2)
             } else {
                 no.seguinte()
             };
-            if nos.contains_key(&continuacao) {
-                lideres.insert(continuacao);
+            for identidade in identidades_de_alvo(no, TipoAresta::Sequencia, continuacao) {
+                if nos.contains_key(&identidade) {
+                    lideres.insert(identidade);
+                }
             }
         }
     }
-    // Alvo indireto observado fora da ROM também é alvo fora declarado
-    // (já entra pelo laço acima quando o nó do salto está elevado; aqui
-    // cobre salto observado cujo nó, por algum motivo, não elevou).
     for (origem, alvos) in &saltos_resolvidos {
         for alvo in alvos {
-            if canonizar(*alvo).is_none() {
+            if *alvo < 0x8000 {
                 alvos_fora.insert((*origem, *alvo));
             }
         }
     }
 
-    // Monta os blocos em ordem de endereço; lacuna ou líder abre bloco novo.
+    // Monta os blocos em ordem de (banco, endereço); lacuna, troca de
+    // banco ou líder abre bloco novo.
     let mut blocos: Vec<BlocoSemantico> = Vec::new();
-    let mut mapa: BTreeMap<u16, (usize, usize)> = BTreeMap::new();
+    let mut mapa: BTreeMap<Identidade, (usize, usize)> = BTreeMap::new();
     let mut anterior: Option<NoSemantico> = None;
     for no in nos.values() {
-        let contiguo = anterior.is_some_and(|anterior| anterior.seguinte() == no.endereco);
-        if blocos.is_empty() || !contiguo || lideres.contains(&no.endereco) {
+        let contiguo = anterior.is_some_and(|anterior| {
+            let origem = Local { banco: anterior.banco, endereco: anterior.endereco };
+            descobrir::local_deslocado(rom, origem, anterior.tamanho as u16)
+                .is_some_and(|local| (local.banco, local.endereco) == no.identidade())
+        });
+        if blocos.is_empty() || !contiguo || lideres.contains(&no.identidade()) {
             blocos.push(BlocoSemantico {
+                banco: no.banco,
                 inicio: no.endereco,
                 nos: Vec::new(),
                 sucessores: Vec::new(),
@@ -991,42 +1099,44 @@ pub fn elevar(rom: &ines::Rom, trace: Option<&Trace>) -> Result<ProgramaElevado,
         }
         let indice_bloco = blocos.len() - 1;
         let indice_no = blocos[indice_bloco].nos.len();
-        mapa.insert(no.endereco, (indice_bloco, indice_no));
+        mapa.insert(no.identidade(), (indice_bloco, indice_no));
         blocos[indice_bloco].nos.push(*no);
         anterior = Some(*no);
     }
     for bloco in &mut blocos {
         let ultimo = *bloco.nos.last().expect("bloco sempre tem ao menos um no");
-        let alvos = saltos_resolvidos.get(&ultimo.endereco);
-        let mut vistos: BTreeSet<(TipoAresta, u16)> = BTreeSet::new();
+        let alvos = saltos_resolvidos.get(&ultimo.identidade());
+        let mut vistos: BTreeSet<(TipoAresta, Identidade)> = BTreeSet::new();
         for (tipo, alvo) in sucessores_do_no(rom, &ultimo, alvos) {
-            if let Some(canonico) = canonizar(alvo) {
-                if nos.contains_key(&canonico) && vistos.insert((tipo, canonico)) {
-                    bloco.sucessores.push((tipo, canonico));
+            for identidade in identidades_de_alvo(&ultimo, tipo, alvo) {
+                if nos.contains_key(&identidade) && vistos.insert((tipo, identidade)) {
+                    bloco.sucessores.push((tipo, identidade));
                 }
             }
         }
     }
 
-    // Conflitos: início dentro dos bytes de outra instrução elevada, mais os
-    // que a descoberta apontou e não viraram nó (ex.: salto para o meio de
-    // instrução que o trace nunca executou por ali).
-    let mut conflitos: BTreeSet<u16> = BTreeSet::new();
+    // Conflitos: início dentro dos bytes de outra instrução elevada
+    // (mesmo banco), mais os da descoberta que não viraram nó.
+    let mut conflitos: BTreeSet<Identidade> = BTreeSet::new();
     for no in nos.values() {
         for deslocamento in 1..no.tamanho as u16 {
-            let dentro = no.endereco.wrapping_add(deslocamento);
-            if nos.contains_key(&dentro) {
-                conflitos.insert(dentro);
+            let origem = Local { banco: no.banco, endereco: no.endereco };
+            if let Some(parte) = descobrir::local_deslocado(rom, origem, deslocamento) {
+                let dentro = (parte.banco, parte.endereco);
+                if nos.contains_key(&dentro) {
+                    conflitos.insert(dentro);
+                }
             }
         }
     }
     for local in &descoberta.conflitos_sobreposicao {
-        conflitos.insert(local.endereco);
+        conflitos.insert((local.banco, local.endereco));
     }
 
-    let executadas_elevadas = executados_canonicos
+    let executadas_elevadas = executados
         .iter()
-        .filter(|endereco| nos.contains_key(endereco))
+        .filter(|identidade| nos.contains_key(identidade))
         .count();
     let total_prg = rom.prg.len();
     let relatorio = RelatorioCobertura {
@@ -1039,7 +1149,7 @@ pub fn elevar(rom: &ines::Rom, trace: Option<&Trace>) -> Result<ProgramaElevado,
         } else {
             bytes_codigo.len() as f64 * 100.0 / total_prg as f64
         },
-        instrucoes_executadas_no_trace: executados_canonicos.len(),
+        instrucoes_executadas_no_trace: executados.len(),
         executadas_elevadas,
         saltos_indiretos_estaticos_nao_resolvidos: descoberta
             .saltos_indiretos_nao_resolvidos
@@ -1055,6 +1165,8 @@ pub fn elevar(rom: &ines::Rom, trace: Option<&Trace>) -> Result<ProgramaElevado,
         mapa,
         relatorio,
         prg_16k,
+        mapper,
+        bancos_prg: ines::bancos_prg_16k(rom),
     })
 }
 
@@ -1150,8 +1262,8 @@ mod testes {
         assert_eq!(
             programa.blocos[0].sucessores,
             vec![
-                (TipoAresta::Chamada, 0xc020),
-                (TipoAresta::Sequencia, 0xc00c)
+                (TipoAresta::Chamada, (1, 0xc020)),
+                (TipoAresta::Sequencia, (1, 0xc00c))
             ]
         );
 
@@ -1196,7 +1308,7 @@ mod testes {
             programa
                 .relatorio
                 .saltos_indiretos_resolvidos_por_trace
-                .get(&0xc011),
+                .get(&(1, 0xc011)),
             Some(&BTreeSet::from([0xc020]))
         );
         // O bloco que termina no JMP indireto ganha o sucessor observado.
@@ -1205,7 +1317,7 @@ mod testes {
             .iter()
             .find(|bloco| bloco.inicio == 0xc00c)
             .unwrap();
-        assert_eq!(bloco.sucessores, vec![(TipoAresta::Salto, 0xc020)]);
+        assert_eq!(bloco.sucessores, vec![(TipoAresta::Salto, (1, 0xc020))]);
     }
 
     #[test]

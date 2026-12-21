@@ -83,3 +83,29 @@ preta intermitente na pista (170/948 quadros → 0/952, etapa 4),
 barra preta do mapa ANTARCTICA (48/207 → 3/183 → resíduo de
 2 quadros, etapas 5–6), OAM truncada perdendo pinguim/foca,
 "E" deformado no título por split em tela estática.
+
+## Cor (etapa 13)
+
+Gabriel relatou cores incorretas no CGB-001 na etapa 12. A tabela
+antiga tinha matizes errados contra a referência NES clássica do
+2C02 (azul $12 roxo, amarelo $38 esverdeado, $3D cinza em vez de
+branco rosado, branco 29/31) e não compensava o LCD reflexivo, que
+lava a cor. A política `apresentacao.paleta` decide: `viva-lcd`
+(padrão) pré-compensa o LCD para o hardware real, `fiel` é o
+RGB555 mais próximo da referência para monitor, `legada` é a
+tabela antiga. Ênfase de cor e cinza do $2001, antes ignorados,
+são genéricos no runtime. Detalhes, números e rede de cor em
+[`maquina-semantica-etapa-13.md`](maquina-semantica-etapa-13.md).
+
+## Etapa 15: cor e mapa
+
+Defeito de atributo dependente de fase corrigido (atributo/paleta
+sujos da troca de cena não são descartados; o mapa ANTARCTICA
+recupera o continente laranja), cena estática sem faixa com corte
+centrado (mapa centrado) e paleta `viva-lcd`/`fiel` refinada pelo
+ótimo perceptual no PC (ΔE médio 9,94→8,69 nas 64 cores, contra a
+referência declarada). Partida a 60,43/s no método reproduzível.
+Cor exata só o CGB-001 confirma; laterais do mapa cortadas e
+SOUTHPOLE pequeno seguem perdas declaradas; buracos da pista e
+progressão de fase aguardam prova no hardware. Detalhes em
+[`maquina-semantica-etapa-15.md`](maquina-semantica-etapa-15.md).

@@ -9,3 +9,4 @@ description = "Maquina semantica do NES no PC: oraculo fiel, IR semantica e elev
 ines = { path = "../ines" }
 mos6502 = { path = "../mos6502" }
 descobrir = { path = "../descobrir" }
+perfil = { path = "../perfil" }

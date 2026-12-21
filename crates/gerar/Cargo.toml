@@ -11,6 +11,9 @@ mos6502 = { path = "../mos6502" }
 descobrir = { path = "../descobrir" }
 ir = { path = "../ir" }
 semantica = { path = "../semantica" }
+perfil = { path = "../perfil" }
+rede_neural = { path = "../rede_neural" }
 
 [dev-dependencies]
 sm83 = { path = "../sm83" }
+perfil = { path = "../perfil" }

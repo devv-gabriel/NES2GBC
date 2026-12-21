@@ -1,0 +1,3 @@
+# Perfil do mapper 2 (uxrom): herda o padrao generico nesta etapa.
+nome = mapper-2-uxrom
+limite = UxROM: fonte do HUD amostrada do oraculo (CHR RAM); assinatura inclui o bitmap CHR amostrado

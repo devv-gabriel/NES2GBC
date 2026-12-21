@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nes2gbc — recompilador de NES para Game Boy Color</title>
+<meta name="description" content="Recompilador estático de NES para Game Boy Color por máquina semântica: duas máquinas fiéis no PC geram um intermediário e dele sai uma ROM .gbc nativa. Software livre, GNU GPL v3.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232e7d32'/%3E%3Crect x='3' y='3' width='10' height='7' rx='1' fill='%23c8e6c9'/%3E%3Ccircle cx='6' cy='13' r='1.4' fill='%23fff'/%3E%3Ccircle cx='11' cy='13' r='1.4' fill='%23e53935'/%3E%3C/svg%3E">
+<style>
+:root{
+  --fundo:#f7f9f7; --superficie:#ffffff; --texto:#1a241c; --suave:#4c5a50;
+  --borda:#d8e2da; --destaque:#2e7d32; --destaque-texto:#ffffff;
+  --codigo-fundo:#eef3ee; --alerta-fundo:#fff8e1; --alerta-borda:#e0b400;
+  --sombra:0 2px 10px rgba(20,40,25,.08);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --fundo:#101511; --superficie:#1a211b; --texto:#e6efe7; --suave:#a7b8ab;
+    --borda:#2e3a30; --destaque:#66bb6a; --destaque-texto:#0d1a0e;
+    --codigo-fundo:#141a15; --alerta-fundo:#2a2410; --alerta-borda:#a88400;
+    --sombra:0 2px 10px rgba(0,0,0,.4);
+  }
+}
+:root[data-tema="claro"]{
+  --fundo:#f7f9f7; --superficie:#ffffff; --texto:#1a241c; --suave:#4c5a50;
+  --borda:#d8e2da; --destaque:#2e7d32; --destaque-texto:#ffffff;
+  --codigo-fundo:#eef3ee; --alerta-fundo:#fff8e1; --alerta-borda:#e0b400;
+  --sombra:0 2px 10px rgba(20,40,25,.08);
+}
+:root[data-tema="escuro"]{
+  --fundo:#101511; --superficie:#1a211b; --texto:#e6efe7; --suave:#a7b8ab;
+  --borda:#2e3a30; --destaque:#66bb6a; --destaque-texto:#0d1a0e;
+  --codigo-fundo:#141a15; --alerta-fundo:#2a2410; --alerta-borda:#a88400;
+  --sombra:0 2px 10px rgba(0,0,0,.4);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0; background:var(--fundo); color:var(--texto);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  line-height:1.6; font-size:1.05rem;
+}
+.pular{
+  position:absolute; left:-9999px; top:0; background:var(--destaque);
+  color:var(--destaque-texto); padding:.6rem 1rem; z-index:10; border-radius:0 0 .5rem 0;
+}
+.pular:focus{left:0}
+a{color:var(--destaque); text-underline-offset:.15em}
+a:focus-visible,button:focus-visible{outline:3px solid var(--destaque); outline-offset:2px; border-radius:.25rem}
+header{
+  background:var(--superficie); border-bottom:1px solid var(--borda);
+  position:sticky; top:0; z-index:5;
+}
+.barra{
+  max-width:64rem; margin:0 auto; padding:.7rem 1.2rem;
+  display:flex; align-items:center; gap:1rem; flex-wrap:wrap;
+}
+.marca{font-weight:800; font-size:1.25rem; letter-spacing:.02em; color:var(--texto); text-decoration:none}
+.marca span{color:var(--destaque)}
+nav{display:flex; gap:1rem; flex-wrap:wrap; margin-left:auto}
+nav a{color:var(--suave); text-decoration:none; font-size:.98rem}
+nav a:hover{color:var(--destaque); text-decoration:underline}
+#tema,.idiomas button{
+  background:var(--codigo-fundo); color:var(--texto); border:1px solid var(--borda);
+  border-radius:2rem; padding:.35rem .9rem; cursor:pointer; font:inherit; font-size:.92rem;
+}
+.idiomas{display:flex; gap:.35rem; flex-wrap:wrap}
+.idiomas button[aria-pressed="true"]{background:var(--destaque); color:var(--destaque-texto); border-color:var(--destaque); font-weight:700}
+main{max-width:64rem; margin:0 auto; padding:0 1.2rem 3rem}
+.hero{padding:3.2rem 0 1.6rem; text-align:center}
+.hero h1{font-size:clamp(2.4rem,7vw,4rem); margin:0 0 .4rem; letter-spacing:.01em}
+.hero h1 span{color:var(--destaque)}
+.hero .chamada{font-size:clamp(1.1rem,3vw,1.35rem); color:var(--suave); max-width:44rem; margin:0 auto 1.6rem}
+.botoes{display:flex; gap:.8rem; justify-content:center; flex-wrap:wrap}
+.botao{
+  display:inline-block; padding:.7rem 1.4rem; border-radius:2rem; text-decoration:none;
+  font-weight:700; border:2px solid var(--destaque);
+}
+.botao.principal{background:var(--destaque); color:var(--destaque-texto)}
+.botao.secundario{color:var(--destaque); background:transparent}
+section{padding:2.2rem 0 .6rem}
+h2{font-size:1.7rem; margin:0 0 .8rem; border-bottom:2px solid var(--borda); padding-bottom:.4rem}
+h3{font-size:1.2rem; margin:1.6rem 0 .5rem}
+p{margin:.6rem 0}
+.citacao{
+  border-left:4px solid var(--destaque); background:var(--superficie);
+  padding:1rem 1.3rem; border-radius:0 .7rem .7rem 0; box-shadow:var(--sombra);
+  font-style:italic; margin:1.2rem 0;
+}
+.citacao footer{font-style:normal; color:var(--suave); margin-top:.6rem; font-size:.95rem}
+.diagrama{
+  background:var(--superficie); border:1px solid var(--borda); border-radius:.9rem;
+  padding:1.2rem; box-shadow:var(--sombra); overflow-x:auto; margin:1.2rem 0;
+}
+.diagrama svg{display:block; margin:0 auto; max-width:100%; height:auto}
+.cartoes{display:grid; grid-template-columns:repeat(auto-fit,minmax(15rem,1fr)); gap:1rem; margin:1.2rem 0}
+.cartao{
+  background:var(--superficie); border:1px solid var(--borda); border-radius:.9rem;
+  padding:1.1rem 1.2rem; box-shadow:var(--sombra);
+}
+.cartao h3{margin-top:0}
+.cartao p{color:var(--suave); margin-bottom:0}
+table{border-collapse:collapse; width:100%; margin:1.2rem 0; background:var(--superficie);
+  border:1px solid var(--borda); border-radius:.7rem; overflow:hidden}
+caption{text-align:left; font-weight:700; padding:.6rem .9rem}
+th,td{padding:.6rem .9rem; text-align:left; border-top:1px solid var(--borda); vertical-align:top}
+thead th{border-top:none; background:var(--codigo-fundo)}
+td.numero{font-weight:700; white-space:nowrap}
+.tabela-rolavel{overflow-x:auto}
+pre{
+  background:var(--codigo-fundo); border:1px solid var(--borda); border-radius:.7rem;
+  padding:1rem 1.2rem; overflow-x:auto; font-size:.94rem; line-height:1.55;
+}
+code{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+p code,li code,td code{background:var(--codigo-fundo); padding:.08em .35em; border-radius:.3em; font-size:.92em}
+.alerta{
+  background:var(--alerta-fundo); border:1px solid var(--alerta-borda);
+  border-radius:.7rem; padding:1rem 1.3rem; margin:1.2rem 0;
+}
+.galeria{display:grid; grid-template-columns:repeat(auto-fit,minmax(13rem,1fr)); gap:1rem; margin:1.2rem 0}
+figure{margin:0; background:var(--superficie); border:1px solid var(--borda);
+  border-radius:.9rem; padding:.9rem; box-shadow:var(--sombra); text-align:center}
+figure img{
+  width:100%; max-width:20rem; height:auto; aspect-ratio:160/144;
+  image-rendering:pixelated; border-radius:.4rem; background:#000;
+}
+figcaption{color:var(--suave); font-size:.93rem; margin-top:.6rem}
+ul{padding-left:1.4rem}
+li{margin:.35rem 0}
+footer.pagina{
+  border-top:1px solid var(--borda); background:var(--superficie);
+  padding:2rem 1.2rem; text-align:center; color:var(--suave);
+}
+footer.pagina nav{justify-content:center; margin:0 0 1rem}
+@media (max-width:40rem){
+  nav{margin-left:0}
+  .hero{padding-top:2.2rem}
+  th,td{padding:.5rem .6rem}
+}
+@media (prefers-reduced-motion: reduce){
+  html{scroll-behavior:auto}
+}
+</style>
+</head>
+<body>
+<a class="pular" href="#conteudo">Pular para o conteúdo</a>
+
+<header>
+  <div class="barra">
+    <a class="marca" href="#inicio">nes<span>2</span>gbc</a>
+    <nav aria-label="Seções da página">
+      <a href="#ideia">A ideia</a>
+      <a href="#estado">Estado medido</a>
+      <a href="#escopo">Escopo</a>
+      <a href="#compilar">Compilar e usar</a>
+      <a href="#documentacao">Documentação</a>
+      <a href="https://github.com/devv-gabriel/NES2GBC">GitHub</a>
+    </nav>
+    <span class="idiomas" role="group" aria-label="Idioma / Language / Idioma">
+      <button type="button" data-idioma="pt" aria-pressed="true">Português</button>
+      <button type="button" data-idioma="en" aria-pressed="false">English</button>
+      <button type="button" data-idioma="es" aria-pressed="false">Español</button>
+    </span>
+    <button id="tema" type="button" aria-pressed="false">Tema escuro</button>
+  </div>
+</header>
+
+<main id="conteudo">
+  <div class="hero" id="inicio">
+    <h1>nes<span>2</span>gbc</h1>
+    <p class="chamada">Recompilador estático de NES para Game Boy Color: lê o ROM
+    <code>.nes</code> do próprio usuário e gera um ROM <code>.gbc</code> com código
+    SM83 nativo — um <strong>port</strong> do jogo, não um emulador rodando dentro do GBC.</p>
+    <div class="botoes">
+      <a class="botao principal" href="https://github.com/devv-gabriel/NES2GBC">Código no GitHub</a>
+      <a class="botao secundario" href="#compilar">Como compilar</a>
+      <a class="botao secundario" href="#estado">Estado medido</a>
+    </div>
+    <p>A interface principal é a GUI Qt 6 (<code>.nes</code> na entrada, <code>.gbc</code> na
+    saída); a CLI faz o mesmo pelo terminal. O núcleo é Rust puro, sem dependências
+    externas, com nomes e comentários em pt-BR. Nenhum ROM de jogo acompanha o projeto.</p>
+  </div>
+
+  <section id="ideia" aria-labelledby="titulo-ideia">
+    <h2 id="titulo-ideia">A ideia: máquina semântica</h2>
+    <p>A arquitetura atual é a proposta de Gabriel, depois de a tradução opcode a opcode
+    (versões 0.1–0.5.5) se mostrar o caminho errado — gráficos remendados, som
+    dessincronizado, fluidez estranha:</p>
+    <blockquote class="citacao">
+      Criar uma máquina semântica de NES (uma espécie de emulador bem fiel) e uma
+      máquina semântica de GBC (muito fiel ao hardware). As máquinas rodam num PC,
+      conversam entre si, mas é uma coisa só: geram o intermediário e depois geram
+      outra ROM GBC.
+      <footer>— Gabriel, autor do projeto</footer>
+    </blockquote>
+
+    <div class="diagrama" role="img" aria-label="Diagrama: o ROM .nes entra na máquina semântica do NES, que produz o intermediário semântico; a máquina semântica do GBC responde custo e capacidade; do intermediário sai a ROM .gbc nativa.">
+      <svg viewBox="0 0 760 300" width="760" height="300" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, sans-serif" font-size="15">
+        <defs>
+          <marker id="seta" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <g fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="10" y="118" width="110" height="64" rx="10"/>
+          <rect x="180" y="30" width="220" height="90" rx="10"/>
+          <rect x="180" y="180" width="220" height="90" rx="10"/>
+          <rect x="470" y="105" width="150" height="90" rx="10"/>
+          <rect x="665" y="118" width="85" height="64" rx="10"/>
+          <path d="M120,150 L168,90" marker-end="url(#seta)"/>
+          <path d="M400,75 L458,128" marker-end="url(#seta)"/>
+          <path d="M458,172 L400,225" marker-end="url(#seta)"/>
+          <path d="M620,150 L653,150" marker-end="url(#seta)"/>
+        </g>
+        <g fill="currentColor" text-anchor="middle">
+          <text x="65" y="145" font-weight="700">ROM .nes</text>
+          <text x="65" y="166" font-size="12">do usuário</text>
+          <text x="290" y="62" font-weight="700">Máquina semântica do NES</text>
+          <text x="290" y="84" font-size="12">oráculo fiel, no PC</text>
+          <text x="290" y="102" font-size="12">verdade quadro a quadro</text>
+          <text x="290" y="212" font-weight="700">Máquina semântica do GBC</text>
+          <text x="290" y="234" font-size="12">alvo fiel, no PC</text>
+          <text x="290" y="252" font-size="12">custo e capacidade em ciclos T</text>
+          <text x="545" y="138" font-weight="700">Intermediário</text>
+          <text x="545" y="158" font-weight="700">semântico (IR)</text>
+          <text x="545" y="178" font-size="12">blocos e efeitos tipados</text>
+          <text x="707" y="145" font-weight="700">ROM .gbc</text>
+          <text x="707" y="166" font-size="12">SM83 nativa</text>
+          <text x="430" y="92" font-size="12">significado</text>
+          <text x="430" y="212" font-size="12">o que cabe, e a que custo</text>
+        </g>
+      </svg>
+    </div>
+
+    <div class="cartoes">
+      <article class="cartao">
+        <h3>Máquina do NES</h3>
+        <p>Executa o jogo fielmente no PC, sem limite de tempo real (~691 quadros/s no
+        jogo de referência), produz a verdade de referência quadro a quadro e eleva o
+        código para o intermediário.</p>
+      </article>
+      <article class="cartao">
+        <h3>Intermediário semântico</h3>
+        <p>Representa significado, não forma: blocos com sucessores tipados e efeitos
+        classificados de vídeo, som e controle, com orçamento de tempo por quadro.</p>
+      </article>
+      <article class="cartao">
+        <h3>Máquina do GBC</h3>
+        <p>Responde quanto cada efeito custa no hardware alvo e o que cabe — camadas,
+        40 sprites, HDMA, paletas, canais de som. Onde não cabe, o intermediário é
+        reescrito antes de gerar código.</p>
+      </article>
+      <article class="cartao">
+        <h3>Rebaixador e verificação</h3>
+        <p>Transforma o intermediário em SM83 nativo, com alocação de registradores por
+        bloco. Verificação diferencial contínua: oráculo × intermediário × emulador
+        externo × hardware real.</p>
+      </article>
+    </div>
+
+    <p><strong>Por que não um emulador dentro do GBC?</strong> Foi medido: um interpretador
+    6502 em SM83 bem otimizado entrega <strong>15,5% da CPU do NES</strong> (faltam 6,4×)
+    só no núcleo, sem vídeo nem som. O orçamento é de ~4,69 ciclos T do GBC por ciclo do
+    NES — por isso as máquinas vivem no PC e a ROM final roda nativa.</p>
+  </section>
+
+  <section id="estado" aria-labelledby="titulo-estado">
+    <h2 id="titulo-estado">Estado medido, sem enfeite</h2>
+    <p>Jogo de referência: <strong>Antarctic Adventure</strong> (mapper 0/NROM, PRG de
+    16 KiB, CHR de 8 KiB). Estado: <strong>etapa 15</strong> da máquina semântica, versão 0.6.0
+    (cor/mapa corrigidos: atributo da troca de cena, mapa centrado, paleta refinada ΔE 9,94→8,69; rede neural com traces reais, 13 frentes, autotreino por ROM e relato de problema na GUI), aguardando reteste de cor/mapa/buracos/progressão no aparelho.
+    <strong>Não é 100%</strong> — os números, com o método:</p>
+
+    <div class="tabela-rolavel">
+    <table>
+      <caption>Medições atuais do jogo de referência</caption>
+      <thead>
+        <tr><th scope="col">Medição</th><th scope="col">Valor</th><th scope="col">Método</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Título</td><td class="numero">59,73 quadros de lógica/s</td><td>PyBoy CGB, método reconstruído da etapa 7</td></tr>
+        <tr><td>Partida</td><td class="numero">60,43 quadros de lógica/s</td><td>PyBoy CGB, método reproduzível: 600 quadros de lógica em 593 quadros GBC (etapa 13: 588 = 60,95/s)</td></tr>
+        <tr><td>Som</td><td class="numero">~99% do andamento original</td><td>tick desacoplado da lógica; loop de 25,7 s igual no hardware</td></tr>
+        <tr><td>Suíte de testes</td><td class="numero">150/150</td><td><code>cargo test --release --workspace</code></td></tr>
+        <tr><td>Estabilidade</td><td class="numero">36.000 quadros com e sem entrada, Start recuperando</td><td>PyBoy CGB, ~10 min emulados</td></tr>
+        <tr><td>Cobertura do intermediário</td><td class="numero">4.180 instruções em 1.401 blocos</td><td>100% dos 3.328 endereços executados no diferencial longo</td></tr>
+        <tr><td>Diferencial × oráculo</td><td class="numero">32.400 quadros, 0 divergências</td><td>seis roteiros, quadro a quadro integral</td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <p>Evolução histórica: 32,3/s (opcode a opcode) → 44,9 → 47,5 → 48,4 →
+    <strong>49,4/s</strong> (etapa 6, método histórico). Na etapa 7, o script reconstruído
+    mediu a etapa 6 em 44,74/s e a etapa 7 em <strong>45,94/s</strong>; os métodos diferem.
+    Na etapa 9 o Antarctic revalidou idêntico (780 quadros GBC), na etapa 10 subiu para 737 quadros GBC (48,62/s), na etapa 11 para 587 quadros GBC (61,05/s), na 12 para 60,84/s, nas 13–14 para 60,95/s e na 15, com cor/mapa corrigidos, para 593 quadros GBC (60,43/s) — acima dos
+    60,1/s do NES nesta carga.</p>
+
+    <div class="galeria">
+      <figure>
+        <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACQCAIAAAAA1/fXAAAFN0lEQVR42u2d3ZHrIAxGnYyLcBnpv4otI2Xsg2cYBvEjQGDsnDP3IetrE+ADIZtI3jYAAFiU143q+v1+3efjOBBPwxt1mcGXaemEXErdszJ3GWRv5u6z2VG3lnsNstfiomq6NWXSj+PIW/vgeP58WXjqBASuFjjoO7+LAy39g7KQqDaZS6LVCK4Khghr8Ch/J6rTcRx+pwd/RiXUX+ImvTQYCGxgtHsWS6eKyXK7prQ3ENjvX6se9Cec4fhb1vNafQbbauyktdWDGWypsbxxOo/Uzst+SU5dnQeAk2V56+mOSM9W4wYH3m+nxkGBAAAAAAAAAHBTPp/v+c+8zDWrGlyuL1B5pnnDF32S9fd39PT7uOH193cEJ5xHNC3KNypaiH+wrY1vq+E8Ys4ZalysalX9T6namixtgBzT58HgzNpBf80MNjS/+aIavkV/SdWZyqnpjnw+31PLNkXNBJb1LjbbsAflCZnuaKhqpqjT2DoZ3IeqVshL3BFp83umxIq/qmwYuf2DXVmCL4NJVaN/BmL3tG430aM4RYJz/OEfXdhSn1NFRc+UXZNyiPzLUwdTldG315UgPwS19csv2ol1veiU5ZHaD1od21xFK9cyVU50eVb66vYCG7oDc24Nq5bqlENr2+RiA3sM9bwZ7NfPDQv/7rA4M9zJsqhpwy61pmjaqy9f3jQ3t2XvbKf094KGNd/JRBe/0TfrfoVl5eXyqXFHGuyK5l753k+ylvLeRz/DKcpWfAq29G2S8qlQwyLUeYMx+sasdkLPW4ODdSgYXw2OqFzYogtY9KlQ/jlRZ1WjfkPDgzn9MuEPd1d4zwx+Ww00TQ0MR31tUW0uT16zqvHR6To0LxOz1+BUR+s90oaD48ZK8fJoe/NOfvQpZrP7Bg9nRnxw8Kt/ZRCADFbIxG7nDwb/pfm6TOhwNJaiGBWuPH+zDiR/T1O3Ko5WnuDHjUVDkk6i8cG10WbRAPPge1P1zA8Ov87RwWce/zJpDT5l1te+tp2pEfP1aFC34auLMemT4xBXT8LiSx7Vyc3alAH3lS7K1hY6vGzs6LwZnJKnthBpb6VtsAoj7rE0KbPhz+yHCOynPpGJS3oECAqRMjco3RBTGm1LZuGfHGW6T5u++hZKL0YuZr5XEjXO0mbUJtxwtqFYTn+Ev7ucOGMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAICn8rrqizOphDKZUGT+qS2R9Uj/1dFcOPK/ZFaX1PmbUeouEy7OsuM3vpi9wE+z1ZzqQGYg84uqLTMzCuXr5KveRm/FbfJFZ/JPyWwsVQrZ9nWgn3n5N5vBQ21+StFMUpXapC3jUhA+ROCeDpWyKQuR2ZZsTTQCt3dQQx6rvAkd0SJ/0Exece9kogdZP72J1lhvTYou8l4BAAAAAAAAAJjwWqESnQ+tqvZrU+8vqt0PbqvVfPal1N1KG+m1XLV5sM57WPZFdB3X15fQ/xaH58zgycY/9RIPk8ViQfZlZ8DQcs7tvEt+JDWZX3zF+yI7tb/iRfdPo8z77jIly3ei5oeCvoa/YBgAAAAAAAAAAObzekAbVtsPzmxmzOfhu0nz94Pz8ccI/KghtcKWMPvBQ/aD19lX/lETPXQ/eKlfDbAffAyyGZcnb3iaFx31lvML5Ij9YNsfDQIAAAAAAAAAgIP94OH7wRupDMdxSXywJrP5NH5xs+FCu8IMHtLL/sSavB987c85NvaDBy2W6/xkh/1g+/3gdRJ0bOwHF73urTs+mM1gAAAAAAAAgFn8A2My4H0jDgPbAAAAAElFTkSuQmCC" width="160" height="144" alt="Tela de título do Antarctic Adventure convertida para GBC: logo inteiro, copyright da Konami e menu de seleção">
+        <figcaption>Título convertido (captura do emulador)</figcaption>
+      </figure>
+      <figure>
+        <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACQCAIAAAAA1/fXAAAFHUlEQVR42u2dXY7rIAxGadVFZBnd/ypmGV3GPERCCPNjwBASnaP70MlNCPCBcULtOgcAAJvyulFdf7+f/3wcB+JpeKMuM/gyLb2QW6l7VuYug+zN3H02H9Rt5V6D7LW5qJpuzZn04zjK1j46Xj5fFp47AYGbBY76LuziSMvwoCwkqU3hkmQ1oquiIcIaPMvfSep0HEfY6dGfSQn1l/hJLw0GAhsY7ZHF0qtistzuKe0NBA7716oHwwlnOP629bx2n8G2GntpbfVgBltqLB+cziOt83JcklNX7wHgZFk+evoj0rPVuMGR9zuocVQgAAAAAAAAANyU7/d3/jMvc8+qRpfrC1Sead7wTd9k/f0dI/0+b3j9/R3RCecRTYvKjUoWEh7sa+PbajjPmHOGGler2lT/U6q+JksbIMf0eTA6s3XQXzODDc1vuaiOu+gvaTpTOTX9ke/3d2rZp6iZwLLe1WYb9qA8odAdHVUtFHUaWy+D/9DUCnmJPyJt/siU2PFblR0jd3ywK0sIZTCpavLPSOyR1n1M9KhOkeiccPgnF7bc51xRyTNl1+QcovDy3MFcZfTt9SXID1Ftw/KrdmJfLzpneaT2k1bHPlfRyrXMlZNcnpW+ur3Ahu7AmkfDpqU659DaNrnawBFDvW4Gh/XzwyJ8OqzODH+yLGrZsMutKZr26suXD83dbfkMtlP6e1HDup9kkovf7If1sMKy8nL51LgjHXZF86x87zdZW3nvs9/hVGWrvgXb+jFJ+VaoYxEafMCY/WDWOqHXrcHROhSNrw5HVC5syQUs+Vao/J5osKpJv6HjxZx+mQiHuy98ZAa/rQaapgaGo761qD6Xp6xZ0/gYdB26l4nVa3Cuo/UeacfBeWOlenmyvWUnP/kWs9t9g4ezIj44+ta/MghABisUYrfLB6P/0tyuEDqcjKWoRoUrz3fWgeTvZeo2xdHKE8K4sWRI0kkyPrg12iwZYB7dN1fP8uAI65wcfObxL4vW4FNmfe1b25kbMb+ADnU7bl2NSV8ch7h7EpZQ8qROftbmDHiodFW2vtDhbWNH183gnDythUh7K22DVRjxiKXJmY1wZj9E4DD1iUxcMiJAVIiUuUPpjpjSZFsKC//iKNPPsumrb6H0YuRiFnolSeMsbUZrwg1vG6rljEf4+8uJMwYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHgqr6tuXEglVMiEIvNPuUzWI/2tk7lw5H/JrC65851R6i4TLs6yEza+mr0gTLPVnepAZiALi2otszAK5c/JN/0avRW3yRddyD8ls7E0KWTb15F+5uXfbAZPtfk5RQtJVVqTtsxLQfgQgUc6VMqmLERmW7I10Qjc30EdeazKJnRGi8JBs3jFvZOJnmT99CZaY701KbrIewUAAAAAAAAAYMLrAW1o2q/N/X5R635wX63W83n2+L1q82Cf32Hh94O3GFjMYIOZFO4E5MTYf38XgVUz6dzOu+RLUpjoRapv4gThRfd4NGWvOJzEVa/b9f6Q6bMNAwAAAAAAAADAetgPtt8PLmxmrIf9YGcrRjn+GIEfNaR22PZnP3jKfvA++8rsBxubaLfZtwbYDz4m2YzLkzc8zYtOesvlBXLGfnD1vgAAAAAAAAAA0Af7wdP3gx2pDOdxSXywJrP5MogPXmpXmMFTejmcWIv3g6/9OodjP3jSYrnPV3bYD7bfD94nQYdjP7jqdbvh+GA2gwEAAAAAAABW8Q9rds7D4NYGBAAAAABJRU5ErkJggg==" width="160" height="144" alt="Menu de seleção de nível do jogo convertido, com cursor alinhado">
+        <figcaption>Menu LEVEL com cursor</figcaption>
+      </figure>
+      <figure>
+        <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACQCAIAAAAA1/fXAAAFGklEQVR42u2dv7GjMBCHMUPwSnDoEl5ICQ4p50KXcWU4dAmEV4JDl3DhBdxjNCAJCdDq3/ebmxs/GzOgT7vaXQn58v39aTLX6xXw5MP4bprm2d+0n97vqTdOlzvXYXwPY5wLSJ9u3oBVmSzsLAv29SLpsM8Y8NSIX4/ILkTL0vKRsFpG3+PXYLoM9X3LYQAupwvKM+4w37Kvs4Vu2Vd+2Z0Hv15xgohFA12v1+nF5xMkoXeMosehn170z9ElqhdrurZOM6pHmY3B8l3KMcO+emZ32YzBU4tHNOX+OfbPMZB/dtfnR6mZRIv5lq39gGdXQ7un3E1b2gULRrUCVgPC0BZmykfHoR+Hfs6G8UYnW7CW8VRYD3Qbw/h2LD6g5kgly6tLHkz+vh5vU5IaupK1z9MUUslSL9d+xUcM2kI3nTw4WS99ZiVrM3FyL1+boC7oIlHAjj3XwniTK4oPeNP5rJez+HItw3xlpuPOB7y4aBPvOo1VfoK1E7ulBelnf9NmO5vWmWmaFGsB3smAvVaPmhijbCxYHWbud427NjG2gCd+jgl4XdiKtbIHTZKYbGAiqAlcvo0A2PFOKhyDi5oPDuGcC+gTkqYslyZhvlpTDh2gdGJcj/TZcyPnOZ5fvJj/V1OAxfvzXWhP0vw8DGfqu/IpQMwVHc/+pv6zHBCOrqkjarvjfLz9u0kNyZ2kO/IaWTPNd02XbRmPgmaSSazJmm9+qnsM4zscXd/WVA/W1mpCB5Xl5MFpmuziGd9A/jaco2ZVZeG500Vgl505EHV31y7W7H7k8W+dNQzJr9WSs2B11oHqtJg6YbTuAYtMWFdG6B4ZsBfI6Unqq/MyWN9y2PykdoILMUM4tuz3yfK1uWtTl7qkzLdx3gJht0Kfv7o8mHiqcMAonLdLCDB2XL4FkweTB5MHMwYzDGeUB0cx4h3ztfKjGBaMKgbM4zCpuGgBxhkFTYEyi5gWLDAAY81dqbabtTWXD3jT8uZZv8Z51i/WWo6I/rm0ICtThxy0rpecBZ++P/O6EyRlxKGrtm2m93Zkf+aqIq9KCx31MI4M+LiD2r0nizBj06aphTybJGCRO0bWEHH1jn5T+LNJZ90bNY10LTju3LBQLmCIB0uOoiXv82BWRpAVh/HBbhGdrkC3TitN2nHDfx83bDenPHhakrcmbVmqt49x9KBMZlSSeHz0iNRNT0zvrOW+le1sx2f9NIB76iUDOPU8WGvKmyG3atNp7lssFlRmWejwap2FA0+Bt2TKUOaSHUfeqicQeygts18fzVo1PGDBslkAY8QARsn2p67yFj99ksO0x0ghP8qRO9ry5hxx0YWrowkmnZYB6yqdEUM5LLjwQB3Ahadhqc8m5RVCJ5hhVw24sU5H5o4WwEGMO7XSGID3kPZafUCalHHElH4pGwsuXKRJAEYARgBGAEYARgBGAK5J/ytZppq79s919c5SurMcvPjU5Sva413er3aP+dYOz1SJ1e7PbzmP+szg/NF8/PrHtU37/2s3jzedx94pawGstoI747U2z2M5vjnwQw6m8/heT9VjcLXdv8AxeO2NveiaDo41FtI12/UYaYmJNmV5Pl9LWh0v98Gwn8dyX7jonYw3T7JmvBhHXSxyHTZ7naceMR+MBSMAIwAjACMAIwAjAFeVB49/ftEKWDACMAIwAjACMAIwAnAt6m6/mQ/GghGAEYARgBGAEYARgBFCCCGEEEIIIYQQQgghhBBCCKGs9Q+1O2TPlqMkywAAAABJRU5ErkJggg==" width="160" height="144" alt="Mapa ANTARCTICA do jogo convertido, sem barra preta">
+        <figcaption>Mapa ANTARCTICA</figcaption>
+      </figure>
+      <figure>
+        <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACQCAIAAAAA1/fXAAAFDElEQVR42u2dsXXbMBCGRT0WGYGlR1DpEVhmnJQeRSO45AguPUJKjpAyBRUGD8ABBxKkAOj7X55MkwJwuA93OMjO8+WCmlYnPZjneRiG5cK8v9z0vt96Gr2z9mzdkZpY15Z5kmH7xw104vZpWeu9421lSe9n0xtazfO8jm1dRxvqL1LbSpaErdo/bmpb77U5C+lp1L3eKYcbXpOWj3K8wHLZ02SDsowbgOTNcF7vrUE2DIMm6+j9HO6k3+m4VBOPYCY9Pdm2I7Dt93O/za3ncw3scCUYZm6r0o6oyUlWw/3TueonICUfyw73Pd6GG5rs8XteU907SnhW/6nbUNh4bRXtHTXaHVW0N5pdgwMnlA1VdDmZFRVzDvYuCnPVuwtz21k5cC70Rqdrgxvc0jFRM4q3wz2ln2mPuzFbNofbhi8Cnu8DVYyV8SUT9Tnc6lmDwWuMS0hykzuutwKySLumanZHaZG5mflMXTe3TCoQlOdRd/76UfSFa2DVBxbKNgOermuujuZ/sr5NXQdrE83neeEsFz5lWU12htfaof5TsAoAW2vfPAMMhpI6NAFIzd3sp/ejVc3mYmBNXDKyJsCp5DYf6aJ5e8NhQ3mmb0Bpn2QF8li04HKrD30VrQnHADBzXM1HwVI1nlpkhItKhBBCCCGEUJnqGptP6m90PPE3QAC8i651rs3y/ioBv39+Rd/0+f62Xv/8+h14Kr0nr9wRzxn3uVpmbc5R44c4YKmXqA5yd9SeNjBH4Sn90FlpSmo/jpdperx6NY6Xy0V8Gu0/SkWyZ5F+3EKApc5XUtQPvUPozduF2X69Y1K3HrnIA/2b96MpyLUnadwzSUv2K+fr9XOqH67LF9Mp63JYr81lYr6uvY/j/x6sN0j9S/c/39/Wf5J3XHv0454A1Wt/6nwlP6f6obvdZis63e6ySPKy0vub7bH6//FxbAT/+Xjb5gf9dJLads/9fQN0tPopWp+UrfHgzFu7f4jg1iP46JUuRZgmMsZz6qJTojzVD7nm3t3vd1Jxw6mbFP2qKfqIlFtj+n1WxOdK6cWl6NrBl5a6SdGk6JcMxOpCv4gUDfXz03gP1OfWGUfD7jMCmKZpHEfrFZwa3q7rshVZuVL0YtNxhradsV2n5YqNzHswREvbofvjjAN2CWXXdcGQ5dUS2JIyn9eB+18fH3R466OkVyAdvTFve33swRBqNe331h4A6ca28156DOk2yrSrVCvhshrLNJdmN88ztVLD1Vl3v9/h2rD4eXDjuuICACMAIwAjACMAIwAjAAMYARgBGAEYARgBGAEYwAjACMAIwAjACMAIwAjAAEYARgBGAEYARgBGAAYwAjACMAIwAjACMAIwgBGAEYARgBGAEYARgBGAAYwAjACMAIwAjACMAAxg1Jr684cchsH8lj/7cqhO/bM6FlowN5WiF7oSyAB7VAHglW4AJIxrBayhi+qOYCVdVkB9gBdmkOMcjCpP0fuPUmiD+gJtWhlzOK7smHROK1TTHgzjogFnwQPjQvfgzWDMrRe6hUZwLjDUWSUCzht2MC4L8P4f95KW69iDibyW92DotgwYui0Dhu5LpGiQvxBg1D7gpCAm4quM4KQfCXMUrgzwBmYwrnIPDsfx+vTr+xdssuik/9kwjuKj7+9HpN5us/ktm3EW9U+BasriervNJmNULuAkLZjda1RBilaG8qppgkttezB6lSoaARgBGAEYLfoLjcLFEMu0cwgAAAAASUVORK5CYII=" width="160" height="144" alt="Partida convertida: pinguim na pista de gelo com HUD de placar, tempo, distância e velocidade no topo">
+        <figcaption>Partida com HUD</figcaption>
+      </figure>
+    </div>
+
+    <h3>Hardware real</h3>
+    <p>Testado num <strong>Game Boy Color kiwi (CGB-001)</strong> com flashcart
+    <strong>GB Pro+ REV.H</strong>, com vídeo gravado do aparelho: a ROM grava na flash do
+    cartucho, boota, título abre, menu navega, mapa sem barra preta, partida contínua por
+    ~90 s sem congelar, música no andamento certo. O vídeo também provou dois defeitos que
+    o emulador não mostrava — HUD da partida ausente (“sem marcar pontos”) e título/menu
+    degradados — e vídeos posteriores pegaram HUD/placar, cores incorretas e mapa.
+    As correções das etapas 12–15 estão <strong>aguardando reteste no hardware</strong>:
+    cor exata, buracos da pista e progressão de fase só o aparelho confirma.
+    SameBoy/BGB seguem não testados.</p>
+  </section>
+
+  <section id="escopo" aria-labelledby="titulo-escopo">
+    <h2 id="titulo-escopo">Escopo honesto</h2>
+    <ul>
+      <li><strong>Hoje, gerando ROM:</strong> mapper 0 (NROM), mapper 2 (UxROM, PRG
+      32–256 KiB, só CHR RAM) e mapper 3 (CNROM, CHR ROM 16–64 KiB) — UxROM/CNROM
+      provados com ROMs sintéticas próprias, nenhum jogo comercial deles convertido ainda.</li>
+      <li><strong>Mapper 1 (MMC1):</strong> oráculo, descoberta e intermediário provados
+      com ROM sintética; a ROM .gbc do MMC1 ainda não é gerada. MMC3 é etapa futura.</li>
+      <li>Cada jogo sai com <strong>cobertura declarada em número</strong>. Descoberta de
+      código é indecidível no geral: “qualquer ROM perfeito” não é uma promessa deste
+      projeto.</li>
+      <li>A geometria 256×240 → 160×144 perde informação por definição. Corte, compressão
+      de faixa e HUD em camada Window são políticas com perdas declaradas.</li>
+    </ul>
+    <div class="alerta" role="note">
+      <strong>Limites atuais:</strong> partida a 60,43/s no método reproduzível (etapa 15), acima dos
+      60,1/s do NES nesta carga; cor exata só o CGB-001 confirma; buracos/progressão pendentes;
+      rede neural classifica, não materializa (sintético não transfere para ROM real, rotinas LORO fraco);
+      sprites 64 → 40; envelope/length de som aproximados, sem DMC e sem sweep;
+      HUD/título/cor/mapa corrigidos no emulador, aguardando reteste no hardware.
+    </div>
+  </section>
+
+  <section id="compilar" aria-labelledby="titulo-compilar">
+    <h2 id="titulo-compilar">Compilar e usar</h2>
+
+    <h3>Windows</h3>
+    <p>Requisitos: Rust estável com host MSVC (via rustup), Qt 6 (Widgets), CMake 3.21+,
+    C++17. Feche a GUI antes de recompilar — executável aberto trava a pasta de saída.
+    Na pasta do projeto, PowerShell comum:</p>
+    <pre><code>powershell -ExecutionPolicy Bypass -File .\ferramentas\compilar-tudo.ps1 -QtPrefixo C:\Qt\6.12.1\mingw_64
+.\dist\nes2gbc-gui.exe</code></pre>
+    <p>Sem <code>-QtPrefixo</code>, o script procura o Qt mais novo em <code>C:\Qt</code>.
+    Ele testa e compila o núcleo, compila a GUI, copia os dois para <code>dist\</code> e
+    para na hora em qualquer falha — nunca publica executável velho achando que deu certo.</p>
+
+    <h3>Linux</h3>
+    <pre><code>./ferramentas/compilar-tudo.sh                    # Qt do sistema
+./ferramentas/compilar-tudo.sh ~/Qt/6.5.3/gcc_64  # Qt fora do sistema
+./dist/nes2gbc-gui</code></pre>
+    <p>Requisitos: Rust estável, Qt 6 (Widgets), CMake 3.21+, C++17. O núcleo Rust não tem
+    dependências externas: <code>cargo build</code> não precisa de rede.</p>
+
+    <h3>GUI Qt 6</h3>
+    <p>Escolha o <code>.nes</code> (botão ou arrastar e soltar), confira onde o
+    <code>.gbc</code> vai sair e clique em <strong>Gerar ROM .gbc</strong>.
+    <strong>Analisar</strong> mostra o relatório de descoberta e cobertura antes de gerar.
+    Há seletor de perfil de configuração (automático, genérico, por mapper, jogo conhecido
+    ou arquivo <code>.perfil</code>), seletor de idioma pt/en/es, painel de rede neural
+    desta ROM (13 frentes, autotreino), botão Relatar problema nesta ROM, Sobre e Manual.</p>
+
+    <h3>Linha de comando</h3>
+    <pre><code>cargo test
+cargo build --release
+./target/release/nes2gbc analisar jogo.nes --detalhes
+./target/release/nes2gbc construir jogo.nes jogo.gbc --semantica
+./target/release/nes2gbc perfil jogo.nes
+./target/release/nes2gbc perfil exportar jogo.nes jogo.perfil
+./target/release/nes2gbc construir jogo.nes jogo.gbc --semantica --perfil jogo.perfil --ajuste espelhamento=vertical
+./target/release/nes2gbc explicar jogo.nes '$C000'
+./target/release/nes2gbc gerar-rom-teste teste.nes
+./target/release/nes2gbc rede treinar jogo.nes
+./target/release/nes2gbc rede estado jogo.nes
+./target/release/nes2gbc relato registrar jogo.nes --categoria cor --descricao "cores incorretas"
+./target/release/nes2gbc relato listar jogo.nes
+./target/release/nes2gbc versao</code></pre>
+    <p><code>construir --semantica</code> é o caminho atual: o oráculo executa o roteiro,
+    eleva para o intermediário e rebaixa para SM83 nativo. Sem <code>--semantica</code>,
+    usa o tradutor opcode a opcode antigo, mantido para comparação.
+    Perfis de configuração decidem espelhamento, política de tela, som e tetos por ROM,
+    com precedência padrão → mapper → jogo (CRC32) → perfil escolhido → ajuste manual.
+    <code>rede treinar|estado|exportar|importar</code> é o autotreino por ROM (local, junto
+    do perfil) e <code>relato registrar|listar|estado</code> guarda os problemas relatados
+    nesta ROM para a conversão seguinte.</p>
+
+    <h3>Testar no flashcart</h3>
+    <ol>
+      <li>Gere a ROM com nome curto e simples, ex.: <code>ANTARCTIC.GBC</code>
+      (512 KiB, MBC5+RAM, somente GBC, checksums conferidos).</li>
+      <li>Copie para a <strong>raiz do microSD</strong> (FAT32). Não atualize o firmware do
+      GB Pro+ — nesse modelo ele é congelado de fábrica e tentar atualizar pode matar o
+      cartucho.</li>
+      <li>Ligue o GBC e selecione a ROM no menu; a primeira gravação na flash leva
+      ~14–22 s.</li>
+      <li>Confira título completo, partida com HUD e placar marcando, som contínuo e
+      fluidez. Se congelar, anote o momento — vídeo é a melhor evidência para corrigir.</li>
+    </ol>
+  </section>
+
+  <section id="documentacao" aria-labelledby="titulo-documentacao">
+    <h2 id="titulo-documentacao">Documentação e código</h2>
+    <ul>
+      <li><a href="https://github.com/devv-gabriel/NES2GBC">Repositório no GitHub</a></li>
+      <li><a href="https://github.com/devv-gabriel/NES2GBC/blob/main/README.md">README do projeto</a></li>
+      <li><a href="https://github.com/devv-gabriel/NES2GBC/tree/main/docs">Documentação completa</a>
+      — arquitetura, intermediário, oráculo e verificação, apresentação gráfica, som,
+      desempenho, histórico de versões, limitações e perfis de configuração</li>
+      <li><a href="https://github.com/devv-gabriel/NES2GBC/issues">Issues</a> ·
+      <a href="https://github.com/devv-gabriel/NES2GBC/releases">Releases</a></li>
+    </ul>
+
+    <h3>Licença</h3>
+    <p>O nes2gbc é software livre, licenciado sob a
+    <a href="https://github.com/devv-gabriel/NES2GBC/blob/main/LICENSE">GNU General Public
+    License, versão 3</a> (GPL-3.0-only). Desenvolvedor: Gabriel Santos
+    (dev.os@outlook.com). Código próprio; núcleo Rust sem dependências externas; GUI em
+    Qt 6 (LGPL v3 do Qt); NESdev Wiki e Pan Docs só como referência de hardware.
+    Os ROMs de entrada são do usuário; nenhum ROM de
+    jogo acompanha o projeto, e a licença do nes2gbc não concede nenhum direito sobre os
+    jogos convertidos.</p>
+  </section>
+</main>
+
+<footer class="pagina">
+  <nav aria-label="Links do projeto">
+    <a href="https://github.com/devv-gabriel/NES2GBC">GitHub</a>
+    <a href="https://github.com/devv-gabriel/NES2GBC/tree/main/docs">Documentação</a>
+    <a href="https://github.com/devv-gabriel/NES2GBC/blob/main/LICENSE">Licença GPL v3</a>
+    <a href="#inicio">Voltar ao topo</a>
+  </nav>
+  <p>nes2gbc — recompilador de NES para Game Boy Color por máquina semântica.
+  Software livre sob a GNU GPL v3. Nenhum ROM de jogo acompanha o projeto.</p>
+</footer>
+
+
+
+<script>
+// Idiomas do site: o portugues e o texto-fonte no HTML (idioma
+// principal); en/es vem deste dicionario, por fragmento de texto.
+// Sem JavaScript, a pagina fica em portugues, completa.
+(function(){
+  var TEXTOS = {"nes2gbc — recompilador de NES para Game Boy Color":["nes2gbc — NES to Game Boy Color recompiler","nes2gbc — recompilador de NES para Game Boy Color"],"Recompilador estático de NES para Game Boy Color por máquina semântica: duas máquinas fiéis no PC geram um intermediário e dele sai uma ROM .gbc nativa. Software livre, GNU GPL v3.":["Static NES-to-Game Boy Color recompiler by semantic machines: two faithful machines on the PC generate an intermediate and from it a native .gbc ROM. Free software, GNU GPL v3.","Recompilador estático de NES para Game Boy Color por máquina semántica: dos máquinas fieles en la PC generan un intermedio y de él sale una ROM .gbc nativa. Software libre, GNU GPL v3."],"Pular para o conteúdo":["Skip to content","Saltar al contenido"],"Seções da página":["Page sections","Secciones de la página"],"A ideia":["The idea","La idea"],"Estado medido":["Measured state","Estado medido"],"Escopo":["Scope","Alcance"],"Compilar e usar":["Build and use","Compilar y usar"],"Documentação":["Documentation","Documentación"],"Recompilador estático de NES para Game Boy Color: lê o ROM":["Static NES-to-Game Boy Color recompiler: it reads the user's own","Recompilador estático de NES para Game Boy Color: lee la ROM"],"do próprio usuário e gera um ROM":["ROM and generates a","del propio usuario y genera una ROM"],"com código SM83 nativo — um":["ROM with native SM83 code — a","con código SM83 nativo — un"],"do jogo, não um emulador rodando dentro do GBC.":["of the game, not an emulator running inside the GBC.","del juego, no un emulador corriendo dentro del GBC."],"Código no GitHub":["Code on GitHub","Código en GitHub"],"Como compilar":["How to build","Cómo compilar"],"A interface principal é a GUI Qt 6 (":["The main interface is the Qt 6 GUI (","La interfaz principal es la GUI Qt 6 ("],"na entrada,":["in,","a la entrada,"],"na saída); a CLI faz o mesmo pelo terminal. O núcleo é Rust puro, sem dependências externas, com nomes e comentários em pt-BR. Nenhum ROM de jogo acompanha o projeto.":["out); the CLI does the same from the terminal. The core is pure Rust, with no external dependencies, and names and comments in Brazilian Portuguese (pt-BR). No game ROM ships with the project.","a la salida); la CLI hace lo mismo desde la terminal. El núcleo es Rust puro, sin dependencias externas, con nombres y comentarios en portugués brasileño (pt-BR). Ninguna ROM de juego acompaña el proyecto."],"A ideia: máquina semântica":["The idea: semantic machines","La idea: máquina semántica"],"A arquitetura atual é a proposta de Gabriel, depois de a tradução opcode a opcode (versões 0.1–0.5.5) se mostrar o caminho errado — gráficos remendados, som dessincronizado, fluidez estranha:":["The current architecture is Gabriel's proposal, after opcode-by-opcode translation (versions 0.1–0.5.5) proved to be the wrong path — patched graphics, out-of-sync sound, strange fluidity:","La arquitectura actual es la propuesta de Gabriel, después de que la traducción opcode a opcode (versiones 0.1–0.5.5) se mostrara el camino equivocado — gráficos remendados, sonido desincronizado, fluidez extraña:"],"Criar uma máquina semântica de NES (uma espécie de emulador bem fiel) e uma máquina semântica de GBC (muito fiel ao hardware). As máquinas rodam num PC, conversam entre si, mas é uma coisa só: geram o intermediário e depois geram outra ROM GBC.":["Create a semantic NES machine (a kind of very faithful emulator) and a semantic GBC machine (very faithful to the hardware). The machines run on a PC, talk to each other, but are one single thing: they generate the intermediate and then generate another GBC ROM.","Crear una máquina semántica de NES (una especie de emulador bien fiel) y una máquina semántica de GBC (muy fiel al hardware). Las máquinas corren en una PC, conversan entre sí, pero son una sola cosa: generan el intermedio y después generan otra ROM GBC."],"— Gabriel, autor do projeto":["— Gabriel, project author","— Gabriel, autor del proyecto"],"Diagrama: o ROM .nes entra na máquina semântica do NES, que produz o intermediário semântico; a máquina semântica do GBC responde custo e capacidade; do intermediário sai a ROM .gbc nativa.":["Diagram: the .nes ROM enters the NES semantic machine, which produces the semantic intermediate; the GBC semantic machine answers cost and capacity; from the intermediate comes the native .gbc ROM.","Diagrama: la ROM .nes entra en la máquina semántica del NES, que produce el intermedio semántico; la máquina semántica del GBC responde costo y capacidad; del intermedio sale la ROM .gbc nativa."],"do usuário":["user's own","del usuario"],"Máquina semântica do NES":["NES semantic machine","Máquina semántica del NES"],"oráculo fiel, no PC":["faithful oracle, on the PC","oráculo fiel, en la PC"],"verdade quadro a quadro":["frame-by-frame truth","verdad cuadro a cuadro"],"Máquina semântica do GBC":["GBC semantic machine","Máquina semántica del GBC"],"alvo fiel, no PC":["faithful target, on the PC","destino fiel, en la PC"],"custo e capacidade em ciclos T":["cost and capacity in T-cycles","costo y capacidad en ciclos T"],"Intermediário":["Semantic","Intermedio"],"semântico (IR)":["intermediate (IR)","semántico (IR)"],"blocos e efeitos tipados":["blocks and typed effects","bloques y efectos tipados"],"SM83 nativa":["native SM83","SM83 nativa"],"significado":["meaning","significado"],"o que cabe, e a que custo":["what fits, and at what cost","qué cabe, y a qué costo"],"Máquina do NES":["NES machine","Máquina del NES"],"Executa o jogo fielmente no PC, sem limite de tempo real (~691 quadros/s no jogo de referência), produz a verdade de referência quadro a quadro e eleva o código para o intermediário.":["Runs the game faithfully on the PC, with no real-time limit (~691 frames/s on the reference game), produces the frame-by-frame reference truth and lifts the code into the intermediate.","Ejecuta el juego fielmente en la PC, sin límite de tiempo real (~691 cuadros/s en el juego de referencia), produce la verdad de referencia cuadro a cuadro y eleva el código al intermedio."],"Intermediário semântico":["Semantic intermediate","Intermedio semántico"],"Representa significado, não forma: blocos com sucessores tipados e efeitos classificados de vídeo, som e controle, com orçamento de tempo por quadro.":["Represents meaning, not form: blocks with typed successors and classified video, sound and input effects, with a per-frame time budget.","Representa significado, no forma: bloques con sucesores tipados y efectos clasificados de video, sonido y control, con presupuesto de tiempo por cuadro."],"Máquina do GBC":["GBC machine","Máquina del GBC"],"Responde quanto cada efeito custa no hardware alvo e o que cabe — camadas, 40 sprites, HDMA, paletas, canais de som. Onde não cabe, o intermediário é reescrito antes de gerar código.":["Answers what each effect costs on the target hardware and what fits — layers, 40 sprites, HDMA, palettes, sound channels. Where it does not fit, the intermediate is rewritten before generating code.","Responde cuánto cuesta cada efecto en el hardware destino y qué cabe — capas, 40 sprites, HDMA, paletas, canales de sonido. Donde no cabe, el intermedio se reescribe antes de generar código."],"Rebaixador e verificação":["Lowerer and verification","Reductor y verificación"],"Transforma o intermediário em SM83 nativo, com alocação de registradores por bloco. Verificação diferencial contínua: oráculo × intermediário × emulador externo × hardware real.":["Turns the intermediate into native SM83, with per-block register allocation. Continuous differential verification: oracle × intermediate × external emulator × real hardware.","Transforma el intermedio en SM83 nativo, con asignación de registros por bloque. Verificación diferencial continua: oráculo × intermedio × emulador externo × hardware real."],"Por que não um emulador dentro do GBC?":["Why not an emulator inside the GBC?","¿Por qué no un emulador dentro del GBC?"],"Foi medido: um interpretador 6502 em SM83 bem otimizado entrega":["It was measured: a well-optimized 6502 interpreter in SM83 delivers","Fue medido: un intérprete 6502 en SM83 bien optimizado entrega"],"15,5% da CPU do NES":["15.5% of the NES CPU","el 15,5% de la CPU del NES"],"(faltam 6,4×) só no núcleo, sem vídeo nem som. O orçamento é de ~4,69 ciclos T do GBC por ciclo do NES — por isso as máquinas vivem no PC e a ROM final roda nativa.":["(6.4× short) for the core alone, without video or sound. The budget is ~4.69 GBC T-cycles per NES cycle — that is why the machines live on the PC and the final ROM runs native.","(faltan 6,4×) solo en el núcleo, sin video ni sonido. El presupuesto es de ~4,69 ciclos T del GBC por ciclo del NES — por eso las máquinas viven en la PC y la ROM final corre nativa."],"Estado medido, sem enfeite":["Measured state, no embellishment","Estado medido, sin adorno"],"Jogo de referência:":["Reference game:","Juego de referencia:"],"(mapper 0/NROM, PRG de 16 KiB, CHR de 8 KiB). Estado:":["(mapper 0/NROM, 16 KiB PRG, 8 KiB CHR). State:","(mapper 0/NROM, PRG de 16 KiB, CHR de 8 KiB). Estado:"],"etapa 15":["stage 15","etapa 15"],"da máquina semântica, versão 0.6.0 (cor/mapa corrigidos: atributo da troca de cena, mapa centrado, paleta refinada ΔE 9,94→8,69; rede neural com traces reais, 13 frentes, autotreino por ROM e relato de problema na GUI), aguardando reteste de cor/mapa/buracos/progressão no aparelho.":["of the semantic machine, version 0.6.0 (color/map fixed: scene-change attribute, centered map, refined palette ΔE 9.94→8.69; neural network with real traces, 13 fronts, per-ROM self-training and GUI problem reporting), awaiting color/map/holes/progression retest on the device.","de la máquina semántica, versión 0.6.0 (color/mapa corregidos: atributo del cambio de escena, mapa centrado, paleta refinada ΔE 9,94→8,69; red neuronal con trazas reales, 13 frentes, autoentrenamiento por ROM y relato de problema en la GUI), aguardando reprueba de color/mapa/huecos/progresión en el aparato."],"Não é 100%":["It is not 100%","No es 100%"],"— os números, com o método:":["— the numbers, with the method:","— los números, con el método:"],"Medições atuais do jogo de referência":["Current measurements of the reference game","Mediciones actuales del juego de referencia"],"Medição":["Measurement","Medición"],"Valor":["Value","Valor"],"Método":["Method","Método"],"Título":["Title","Título"],"59,73 quadros de lógica/s":["59.73 logic frames/s","59,73 cuadros de lógica/s"],"PyBoy CGB, método reconstruído da etapa 7":["PyBoy CGB, reconstructed stage-7 method","PyBoy CGB, método reconstruido de la etapa 7"],"Partida":["Gameplay","Partida"],"60,43 quadros de lógica/s":["60.43 logic frames/s","60,43 cuadros de lógica/s"],"PyBoy CGB, método reproduzível: 600 quadros de lógica em 593 quadros GBC (etapa 13: 588 = 60,95/s)":["PyBoy CGB, reproducible method: 600 logic frames in 593 GBC frames (stage 13: 588 = 60.95/s)","PyBoy CGB, método reproducible: 600 cuadros de lógica en 593 cuadros GBC (etapa 13: 588 = 60,95/s)"],"Som":["Sound","Sonido"],"~99% do andamento original":["~99% of the original tempo","~99% del andamento original"],"tick desacoplado da lógica; loop de 25,7 s igual no hardware":["tick decoupled from logic; 25.7 s loop identical on hardware","tick desacoplado de la lógica; bucle de 25,7 s igual en hardware"],"Suíte de testes":["Test suite","Suite de pruebas"],"Estabilidade":["Stability","Estabilidad"],"36.000 quadros com e sem entrada, Start recuperando":["36,000 frames with and without input, Start recovering","36.000 cuadros con y sin entrada, Start recuperando"],"PyBoy CGB, ~10 min emulados":["PyBoy CGB, ~10 emulated minutes","PyBoy CGB, ~10 min emulados"],"Cobertura do intermediário":["Intermediate coverage","Cobertura del intermedio"],"4.180 instruções em 1.401 blocos":["4,180 instructions in 1,401 blocks","4.180 instrucciones en 1.401 bloques"],"100% dos 3.328 endereços executados no diferencial longo":["100% of the 3,328 addresses executed in the long differential","100% de las 3.328 direcciones ejecutadas en el diferencial largo"],"Diferencial × oráculo":["Differential × oracle","Diferencial × oráculo"],"32.400 quadros, 0 divergências":["32,400 frames, 0 divergences","32.400 cuadros, 0 divergencias"],"seis roteiros, quadro a quadro integral":["six scripts, full frame by frame","seis guiones, cuadro a cuadro integral"],"Evolução histórica: 32,3/s (opcode a opcode) → 44,9 → 47,5 → 48,4 →":["Historical evolution: 32.3/s (opcode by opcode) → 44.9 → 47.5 → 48.4 →","Evolución histórica: 32,3/s (opcode a opcode) → 44,9 → 47,5 → 48,4 →"],"49,4/s":["49.4/s","49,4/s"],"(etapa 6, método histórico). Na etapa 7, o script reconstruído mediu a etapa 6 em 44,74/s e a etapa 7 em":["(stage 6, historical method). In stage 7, the reconstructed script measured stage 6 at 44.74/s and stage 7 at","(etapa 6, método histórico). En la etapa 7, el script reconstruido midió la etapa 6 en 44,74/s y la etapa 7 en"],"45,94/s":["45.94/s","45,94/s"],"; os métodos diferem. Na etapa 9 o Antarctic revalidou idêntico (780 quadros GBC), na etapa 10 subiu para 737 quadros GBC (48,62/s), na etapa 11 para 587 quadros GBC (61,05/s), na 12 para 60,84/s, nas 13–14 para 60,95/s e na 15, com cor/mapa corrigidos, para 593 quadros GBC (60,43/s) — acima dos 60,1/s do NES nesta carga.":["; the methods differ. In stage 9, Antarctic revalidated identically (780 GBC frames), in stage 10 it rose to 737 GBC frames (48.62/s), in stage 11 to 587 GBC frames (61.05/s), in 12 to 60.84/s, in 13–14 to 60.95/s and in 15, with color/map fixed, to 593 GBC frames (60.43/s) — above the NES's 60.1/s in this load.","; los métodos difieren. En la etapa 9 el Antarctic revalidó idéntico (780 cuadros GBC), en la etapa 10 subió a 737 cuadros GBC (48,62/s), en la etapa 11 a 587 cuadros GBC (61,05/s), en la 12 a 60,84/s, en las 13–14 a 60,95/s y en la 15, con color/mapa corregidos, a 593 cuadros GBC (60,43/s) — por encima de los 60,1/s del NES en esta carga."],"Tela de título do Antarctic Adventure convertida para GBC: logo inteiro, copyright da Konami e menu de seleção":["Antarctic Adventure title screen converted to GBC: whole logo, Konami copyright and selection menu","Pantalla de título del Antarctic Adventure convertida para GBC: logo entero, copyright de Konami y menú de selección"],"Título convertido (captura do emulador)":["Converted title (emulator capture)","Título convertido (captura del emulador)"],"Menu de seleção de nível do jogo convertido, com cursor alinhado":["Converted game's level selection menu, with aligned cursor","Menú de selección de nivel del juego convertido, con cursor alineado"],"Menu LEVEL com cursor":["LEVEL menu with cursor","Menú LEVEL con cursor"],"Mapa ANTARCTICA do jogo convertido, sem barra preta":["ANTARCTICA map of the converted game, without black bar","Mapa ANTARCTICA del juego convertido, sin barra negra"],"Mapa ANTARCTICA":["ANTARCTICA map","Mapa ANTARCTICA"],"Partida convertida: pinguim na pista de gelo com HUD de placar, tempo, distância e velocidade no topo":["Converted gameplay: penguin on the ice track with score, time, distance and speed HUD at the top","Partida convertida: pingüino en la pista de hielo con HUD de marcador, tiempo, distancia y velocidad arriba"],"Partida com HUD":["Gameplay with HUD","Partida con HUD"],"Hardware real":["Real hardware","Hardware real"],"Testado num":["Tested on a","Probado en un"],"com flashcart":["with a","con flashcart"],", com vídeo gravado do aparelho: a ROM grava na flash do cartucho, boota, título abre, menu navega, mapa sem barra preta, partida contínua por ~90 s sem congelar, música no andamento certo. O vídeo também provou dois defeitos que o emulador não mostrava — HUD da partida ausente (“sem marcar pontos”) e título/menu degradados — e vídeos posteriores pegaram HUD/placar, cores incorretas e mapa. As correções das etapas 12–15 estão":["flashcart, with video recorded from the device: the ROM writes to the cartridge flash, boots, the title opens, the menu navigates, the map has no black bar, gameplay runs continuously for ~90 s without freezing, music at the right tempo. The video also proved two defects the emulator did not show — missing gameplay HUD (“not scoring points”) and degraded title/menu — and later videos caught HUD/score, wrong colors and map. The stage 12–15 fixes are",", con video grabado del aparato: la ROM graba en la flash del cartucho, arranca, el título abre, el menú navega, el mapa sin barra negra, partida continua por ~90 s sin congelar, música en el andamento correcto. El video también probó dos defectos que el emulador no mostraba — HUD de la partida ausente («sin marcar puntos») y título/menú degradados — y videos posteriores atraparon HUD/marcador, colores incorrectos y mapa. Las correcciones de las etapas 12–15 están"],"aguardando reteste no hardware":["awaiting retest on hardware","aguardando nueva prueba en hardware"],": cor exata, buracos da pista e progressão de fase só o aparelho confirma. SameBoy/BGB seguem não testados.":[": exact color, track holes and stage progression only the device confirms. SameBoy/BGB remain untested.",": el color exacto, los huecos de la pista y la progresión de fase solo los confirma el aparato. SameBoy/BGB siguen sin probar."],"Escopo honesto":["Honest scope","Alcance honesto"],"Hoje, gerando ROM:":["Today, generating ROMs:","Hoy, generando ROM:"],"mapper 0 (NROM), mapper 2 (UxROM, PRG 32–256 KiB, só CHR RAM) e mapper 3 (CNROM, CHR ROM 16–64 KiB) — UxROM/CNROM provados com ROMs sintéticas próprias, nenhum jogo comercial deles convertido ainda.":["mapper 0 (NROM), mapper 2 (UxROM, 32–256 KiB PRG, CHR RAM only) and mapper 3 (CNROM, 16–64 KiB CHR ROM) — UxROM/CNROM proven with our own synthetic ROMs, no commercial game for them converted yet.","mapper 0 (NROM), mapper 2 (UxROM, PRG 32–256 KiB, solo CHR RAM) y mapper 3 (CNROM, CHR ROM 16–64 KiB) — UxROM/CNROM probados con ROMs sintéticas propias, ningún juego comercial de ellos convertido todavía."],"oráculo, descoberta e intermediário provados com ROM sintética; a ROM .gbc do MMC1 ainda não é gerada. MMC3 é etapa futura.":["oracle, discovery and intermediate proven with a synthetic ROM; the MMC1 .gbc ROM is not generated yet. MMC3 is a future stage.","oráculo, descubrimiento e intermedio probados con ROM sintética; la ROM .gbc del MMC1 aún no se genera. MMC3 es etapa futura."],"Cada jogo sai com":["Every game comes out with","Cada juego sale con"],"cobertura declarada em número":["coverage declared as a number","cobertura declarada en número"],". Descoberta de código é indecidível no geral: “qualquer ROM perfeito” não é uma promessa deste projeto.":[". Code discovery is undecidable in general: “any ROM, perfect” is not a promise of this project.",". El descubrimiento de código es indecidible en general: «cualquier ROM perfecto» no es una promesa de este proyecto."],"A geometria 256×240 → 160×144 perde informação por definição. Corte, compressão de faixa e HUD em camada Window são políticas com perdas declaradas.":["The 256×240 → 160×144 geometry loses information by definition. Cropping, strip compression and HUD on the Window layer are policies with declared losses.","La geometría 256×240 → 160×144 pierde información por definición. Corte, compresión de franja y HUD en capa Window son políticas con pérdidas declaradas."],"Limites atuais:":["Current limits:","Límites actuales:"],"partida a 60,43/s no método reproduzível (etapa 15), acima dos 60,1/s do NES nesta carga; cor exata só o CGB-001 confirma; buracos/progressão pendentes; rede neural classifica, não materializa (sintético não transfere para ROM real, rotinas LORO fraco); sprites 64 → 40; envelope/length de som aproximados, sem DMC e sem sweep; HUD/título/cor/mapa corrigidos no emulador, aguardando reteste no hardware.":["gameplay at 60.43/s in the reproducible method (stage 15), above the NES's 60.1/s in this load; exact color only the CGB-001 confirms; holes/progression pending; the neural network classifies, it does not materialize (synthetic does not transfer to real ROMs, rotinas LORO weak); 64 → 40 sprites; sound envelope/length approximated, no DMC and no sweep; HUD/title/color/map fixed in the emulator, awaiting hardware retest.","partida a 60,43/s en el método reproducible (etapa 15), por encima de los 60,1/s del NES en esta carga; el color exacto solo lo confirma el CGB-001; huecos/progresión pendientes; la red neuronal clasifica, no materializa (el sintético no transfiere a ROM real, rotinas LORO débil); sprites 64 → 40; envelope/length de sonido aproximados, sin DMC y sin sweep; HUD/título/color/mapa corregidos en el emulador, aguardando reprueba en hardware."],"Requisitos: Rust estável com host MSVC (via rustup), Qt 6 (Widgets), CMake 3.21+, C++17. Feche a GUI antes de recompilar — executável aberto trava a pasta de saída. Na pasta do projeto, PowerShell comum:":["Requirements: stable Rust with MSVC host (via rustup), Qt 6 (Widgets), CMake 3.21+, C++17. Close the GUI before rebuilding — a running executable locks the output folder. In the project folder, plain PowerShell:","Requisitos: Rust estable con host MSVC (vía rustup), Qt 6 (Widgets), CMake 3.21+, C++17. Cierra la GUI antes de recompilar — un ejecutable abierto traba la carpeta de salida. En la carpeta del proyecto, PowerShell común:"],"Sem":["Without","Sin"],", o script procura o Qt mais novo em":[", the script looks for the newest Qt in",", el script busca el Qt más nuevo en"],". Ele testa e compila o núcleo, compila a GUI, copia os dois para":[". It tests and builds the core, builds the GUI, copies both to",". Prueba y compila el núcleo, compila la GUI, copia los dos a"],"e para na hora em qualquer falha — nunca publica executável velho achando que deu certo.":["and stops immediately on any failure — it never publishes a stale executable thinking it succeeded.","y para en el acto ante cualquier fallo — nunca publica un ejecutable viejo creyendo que salió bien."],"./ferramentas/compilar-tudo.sh # Qt do sistema ./ferramentas/compilar-tudo.sh ~/Qt/6.5.3/gcc_64 # Qt fora do sistema ./dist/nes2gbc-gui":["./ferramentas/compilar-tudo.sh                    # system Qt\n./ferramentas/compilar-tudo.sh ~/Qt/6.5.3/gcc_64  # Qt outside the system\n./dist/nes2gbc-gui","./ferramentas/compilar-tudo.sh                    # Qt del sistema\n./ferramentas/compilar-tudo.sh ~/Qt/6.5.3/gcc_64  # Qt fuera del sistema\n./dist/nes2gbc-gui"],"Requisitos: Rust estável, Qt 6 (Widgets), CMake 3.21+, C++17. O núcleo Rust não tem dependências externas:":["Requirements: stable Rust, Qt 6 (Widgets), CMake 3.21+, C++17. The Rust core has no external dependencies:","Requisitos: Rust estable, Qt 6 (Widgets), CMake 3.21+, C++17. El núcleo Rust no tiene dependencias externas:"],"não precisa de rede.":["needs no network.","no necesita red."],"Escolha o":["Pick the","Elige el"],"(botão ou arrastar e soltar), confira onde o":["(button or drag and drop), check where the","(botón o arrastrar y soltar), revisa dónde saldrá el"],"vai sair e clique em":["will come out and click","y haz clic en"],"Gerar ROM .gbc":["Generate .gbc ROM","Generar ROM .gbc"],"Analisar":["Analyze","Analizar"],"mostra o relatório de descoberta e cobertura antes de gerar. Há seletor de perfil de configuração (automático, genérico, por mapper, jogo conhecido ou arquivo":["shows the discovery and coverage report before generating. There is a configuration profile selector (automatic, generic, per mapper, known game or","muestra el informe de descubrimiento y cobertura antes de generar. Hay selector de perfil de configuración (automático, genérico, por mapper, juego conocido o archivo"],"), seletor de idioma pt/en/es, painel de rede neural desta ROM (13 frentes, autotreino), botão Relatar problema nesta ROM, Sobre e Manual.":[") file), pt/en/es language selector, neural-network panel for this ROM (13 fronts, self-training), Report-a-problem button, About and Manual.",") , selector de idioma pt/en/es, panel de red neuronal de esta ROM (13 frentes, autoentrenamiento), botón Relatar problema en esta ROM, Acerca de y Manual."],"Linha de comando":["Command line","Línea de comandos"],"é o caminho atual: o oráculo executa o roteiro, eleva para o intermediário e rebaixa para SM83 nativo. Sem":["is the current path: the oracle runs the script, lifts to the intermediate and lowers to native SM83. Without","es el camino actual: el oráculo ejecuta el guion, eleva al intermedio y reduce a SM83 nativo. Sin"],", usa o tradutor opcode a opcode antigo, mantido para comparação. Perfis de configuração decidem espelhamento, política de tela, som e tetos por ROM, com precedência padrão → mapper → jogo (CRC32) → perfil escolhido → ajuste manual.":[" , it uses the old opcode-by-opcode translator, kept for comparison. Configuration profiles decide mirroring, screen policy, sound and caps per ROM, with precedence default → mapper → game (CRC32) → chosen profile → manual adjustment.",", usa el traductor opcode a opcode antiguo, mantenido para comparación. Los perfiles de configuración deciden espejado, política de pantalla, sonido y techos por ROM, con precedencia estándar → mapper → juego (CRC32) → perfil elegido → ajuste manual."],"Testar no flashcart":["Testing on the flashcart","Probar en el flashcart"],"Gere a ROM com nome curto e simples, ex.:":["Generate the ROM with a short, simple name, e.g.:","Genera la ROM con nombre corto y simple, ej.:"],"(512 KiB, MBC5+RAM, somente GBC, checksums conferidos).":["(512 KiB, MBC5+RAM, GBC-only, checksums verified).","(512 KiB, MBC5+RAM, solo GBC, checksums revisados)."],"Copie para a":["Copy it to the","Copia a la"],"raiz do microSD":["root of the microSD","raíz de la microSD"],"(FAT32). Não atualize o firmware do GB Pro+ — nesse modelo ele é congelado de fábrica e tentar atualizar pode matar o cartucho.":["(FAT32). Do not update the GB Pro+ firmware — on this model it is factory-frozen and trying to update it can kill the cartridge.","(FAT32). No actualices el firmware del GB Pro+ — en ese modelo es congelado de fábrica y tratar de actualizarlo puede matar el cartucho."],"Ligue o GBC e selecione a ROM no menu; a primeira gravação na flash leva ~14–22 s.":["Turn on the GBC and select the ROM in the menu; the first flash write takes ~14–22 s.","Enciende el GBC y selecciona la ROM en el menú; la primera grabación en la flash lleva ~14–22 s."],"Confira título completo, partida com HUD e placar marcando, som contínuo e fluidez. Se congelar, anote o momento — vídeo é a melhor evidência para corrigir.":["Check the full title, gameplay with HUD and score counting, continuous sound and fluidity. If it freezes, note the moment — video is the best evidence for fixing it.","Revisa título completo, partida con HUD y marcador contando, sonido continuo y fluidez. Si se congela, anota el momento — el video es la mejor evidencia para corregir."],"Documentação e código":["Documentation and code","Documentación y código"],"Repositório no GitHub":["Repository on GitHub","Repositorio en GitHub"],"README do projeto":["Project README","README del proyecto"],"Documentação completa":["Full documentation","Documentación completa"],"— arquitetura, intermediário, oráculo e verificação, apresentação gráfica, som, desempenho, histórico de versões, limitações e perfis de configuração":["— architecture, intermediate, oracle and verification, graphics presentation, sound, performance, version history, limitations and configuration profiles","— arquitectura, intermedio, oráculo y verificación, presentación gráfica, sonido, rendimiento, historial de versiones, limitaciones y perfiles de configuración"],"Licença":["License","Licencia"],"O nes2gbc é software livre, licenciado sob a":["nes2gbc is free software, licensed under the","El nes2gbc es software libre, licenciado bajo la"],"GNU General Public License, versão 3":["GNU General Public License, version 3","GNU General Public License, versión 3"],"(GPL-3.0-only). Desenvolvedor: Gabriel Santos (dev.os@outlook.com). Código próprio; núcleo Rust sem dependências externas; GUI em Qt 6 (LGPL v3 do Qt); NESdev Wiki e Pan Docs só como referência de hardware. Os ROMs de entrada são do usuário; nenhum ROM de jogo acompanha o projeto, e a licença do nes2gbc não concede nenhum direito sobre os jogos convertidos.":["(GPL-3.0-only). Developer: Gabriel Santos (dev.os@outlook.com). Own code; Rust core with no external dependencies; GUI in Qt 6 (Qt's LGPL v3); NESdev Wiki and Pan Docs only as hardware reference. Input ROMs belong to the user; no game ROM ships with the project, and the nes2gbc license grants no rights over converted games.","(GPL-3.0-only). Desarrollador: Gabriel Santos (dev.os@outlook.com). Código propio; núcleo Rust sin dependencias externas; GUI en Qt 6 (LGPL v3 de Qt); NESdev Wiki y Pan Docs solo como referencia de hardware. Las ROMs de entrada son del usuario; ninguna ROM de juego acompaña el proyecto, y la licencia del nes2gbc no concede ningún derecho sobre los juegos convertidos."],"Links do projeto":["Project links","Enlaces del proyecto"],"Licença GPL v3":["GPL v3 license","Licencia GPL v3"],"Voltar ao topo":["Back to top","Volver arriba"],"nes2gbc — recompilador de NES para Game Boy Color por máquina semântica. Software livre sob a GNU GPL v3. Nenhum ROM de jogo acompanha o projeto.":["nes2gbc — NES to Game Boy Color recompiler by semantic machines. Free software under the GNU GPL v3. No game ROM ships with the project.","nes2gbc — recompilador de NES para Game Boy Color por máquina semántica. Software libre bajo la GNU GPL v3. Ninguna ROM de juego acompaña el proyecto."]};
+  var TEMAS = {pt:['Tema escuro','Tema claro'],
+               en:['Dark theme','Light theme'],
+               es:['Tema oscuro','Tema claro']};
+  var LINKS = {
+    en:{'https://github.com/devv-gabriel/NES2GBC/blob/main/README.md':
+          'https://github.com/devv-gabriel/NES2GBC/blob/main/README.en.md',
+        'https://github.com/devv-gabriel/NES2GBC/tree/main/docs':
+          'https://github.com/devv-gabriel/NES2GBC/tree/main/docs/en'},
+    es:{'https://github.com/devv-gabriel/NES2GBC/blob/main/README.md':
+          'https://github.com/devv-gabriel/NES2GBC/blob/main/README.es.md',
+        'https://github.com/devv-gabriel/NES2GBC/tree/main/docs':
+          'https://github.com/devv-gabriel/NES2GBC/tree/main/docs/es'}
+  };
+  var idioma = 'pt';
+  var nos = [], atributos = [], links = [];
+  function normalizar(s){ return s.replace(/\s+/g,' ').trim(); }
+  var walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT);
+  var no;
+  while((no = walker.nextNode())){
+    var pai = no.parentNode;
+    if(!pai || pai.tagName==='SCRIPT' || pai.tagName==='STYLE') continue;
+    if(pai.id==='tema') continue;
+    var chave = normalizar(no.nodeValue);
+    if(chave && TEXTOS[chave]) nos.push({no:no, original:no.nodeValue, chave:chave});
+  }
+  document.querySelectorAll('[alt],[aria-label],[title]').forEach(function(el){
+    ['alt','aria-label','title'].forEach(function(attr){
+      var v = el.getAttribute(attr);
+      if(v && TEXTOS[normalizar(v)])
+        atributos.push({el:el, attr:attr, original:v, chave:normalizar(v)});
+    });
+  });
+  var meta = document.querySelector('meta[name="description"]');
+  if(meta && TEXTOS[normalizar(meta.getAttribute('content'))])
+    atributos.push({el:meta, attr:'content', original:meta.getAttribute('content'),
+                    chave:normalizar(meta.getAttribute('content'))});
+  document.querySelectorAll('a[href]').forEach(function(a){
+    links.push({a:a, original:a.getAttribute('href')});
+  });
+
+  var botaoTema = document.getElementById('tema');
+  var raiz = document.documentElement;
+  function escuroAtual(){
+    if(raiz.dataset.tema) return raiz.dataset.tema==='escuro';
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+  function atualizarTema(){
+    var escuro = escuroAtual();
+    botaoTema.textContent = TEMAS[idioma][escuro?1:0];
+    botaoTema.setAttribute('aria-pressed', escuro?'true':'false');
+  }
+  botaoTema.addEventListener('click',function(){
+    raiz.dataset.tema = escuroAtual()?'claro':'escuro';
+    atualizarTema();
+  });
+
+  function aplicar(novo){
+    idioma = novo;
+    var idx = novo==='en'?0:(novo==='es'?1:-1);
+    nos.forEach(function(item){
+      if(idx<0){ item.no.nodeValue = item.original; return; }
+      var ini = item.original.match(/^\s*/)[0];
+      var fim = item.original.match(/\s*$/)[0];
+      item.no.nodeValue = ini + TEXTOS[item.chave][idx] + fim;
+    });
+    atributos.forEach(function(item){
+      item.el.setAttribute(item.attr, idx<0?item.original:TEXTOS[item.chave][idx]);
+    });
+    links.forEach(function(item){
+      var mapa = LINKS[novo] || {};
+      item.a.setAttribute('href', mapa[item.original] || item.original);
+    });
+    raiz.lang = novo==='pt' ? 'pt-BR' : novo;
+    document.querySelectorAll('[data-idioma]').forEach(function(b){
+      b.setAttribute('aria-pressed', b.dataset.idioma===novo ? 'true' : 'false');
+    });
+    atualizarTema();
+    try{ localStorage.setItem('nes2gbc-idioma', novo); }catch(e){}
+  }
+  document.querySelectorAll('[data-idioma]').forEach(function(b){
+    b.addEventListener('click',function(){ aplicar(b.dataset.idioma); });
+  });
+  var inicial = null;
+  try{ inicial = localStorage.getItem('nes2gbc-idioma'); }catch(e){}
+  if(inicial!=='pt' && inicial!=='en' && inicial!=='es'){
+    var nav = (navigator.language||'pt').toLowerCase();
+    inicial = nav.indexOf('en')===0 ? 'en' : (nav.indexOf('es')===0 ? 'es' : 'pt');
+  }
+  aplicar(inicial);
+})();
+</script>
+</body>
+</html>

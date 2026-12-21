@@ -1,0 +1,9 @@
+[package]
+name = "perfil"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Perfis de configuracao da maquina semantica do nes2gbc"
+
+[dependencies]
+ines = { path = "../ines" }

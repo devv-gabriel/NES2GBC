@@ -117,3 +117,96 @@ fn espera_vblank_e_contador_por_quadro() {
     );
     assert!(relatorio.contains("ler_estado_ppu"), "relatorio: {relatorio}");
 }
+
+
+#[test]
+fn perfil_padrao_identico_e_ajuste_muda_constante() {
+    // Etapa 9: sem perfil informado = automatico = mesma ROM; ajuste
+    // de teto de fila vira constante diferente na ROM (resolvido no
+    // PC, sem custo de interpretacao no GBC); relatorio declara a
+    // origem de cada decisao.
+    let rom_nes = semantica::roms_sinteticas::rom_uxrom();
+    let rom = ines::analisar(&rom_nes).unwrap();
+    let programa = semantica::ir_semantica::elevar(&rom, None).unwrap();
+    let automatico = gerar::gerar_semantico(&rom, &programa, None).unwrap();
+    let resolvido = perfil::resolver_automatico(&rom);
+    let explicito =
+        gerar::gerar_semantico_com_perfil(&rom, &programa, None, &resolvido).unwrap();
+    assert_eq!(automatico.rom_gbc, explicito.rom_gbc);
+    assert!(automatico.relatorio.contains("perfil de configuracao"));
+    assert!(automatico.relatorio.contains("mapper 2"));
+
+    let mut ajustes = perfil::PerfilParcial::default();
+    perfil::aplicar_decisao(&mut ajustes, "desempenho.teto_fila_nmi", "8").unwrap();
+    let com_ajuste = perfil::resolver(&rom, None, false, Some(&ajustes));
+    let ajustado =
+        gerar::gerar_semantico_com_perfil(&rom, &programa, None, &com_ajuste).unwrap();
+    assert_ne!(automatico.rom_gbc, ajustado.rom_gbc);
+    assert!(ajustado.relatorio.contains("ajuste manual"));
+}
+
+#[test]
+fn perfil_cnrom_e_recusas_claras() {
+    let rom_nes = semantica::roms_sinteticas::rom_cnrom();
+    let rom = ines::analisar(&rom_nes).unwrap();
+    let programa = semantica::ir_semantica::elevar(&rom, None).unwrap();
+    let resolvido = perfil::resolver_automatico(&rom);
+    assert!(resolvido.camadas.iter().any(|c| c.contains("mapper 3")));
+    gerar::gerar_semantico_com_perfil(&rom, &programa, None, &resolvido).unwrap();
+
+    // Politica reconhecida mas sem materializacao: recusa clara.
+    let mut ajustes = perfil::PerfilParcial::default();
+    perfil::aplicar_decisao(&mut ajustes, "tela.politica", "camera").unwrap();
+    let com_camera = perfil::resolver(&rom, None, false, Some(&ajustes));
+    let erro = gerar::gerar_semantico_com_perfil(&rom, &programa, None, &com_camera)
+        .unwrap_err()
+        .to_string();
+    assert!(erro.contains("camera"), "{erro}");
+
+    // Tick ligado sem prova na IR sintetica: recusa clara.
+    let mut ajustes = perfil::PerfilParcial::default();
+    perfil::aplicar_decisao(&mut ajustes, "som.tick_desacoplado", "ligado").unwrap();
+    let com_tick = perfil::resolver(&rom, None, false, Some(&ajustes));
+    let erro = gerar::gerar_semantico_com_perfil(&rom, &programa, None, &com_tick)
+        .unwrap_err()
+        .to_string();
+    assert!(erro.contains("tick_desacoplado"), "{erro}");
+}
+
+#[test]
+fn truque_pla_pla_rts_e_txs_no_nmi_nao_vazam_pilha() {
+    // Etapa 11 (soak): dentro do NMI, PLA/PLA/RTS descarta um nivel
+    // de retorno e TXS abandona quadros; sem reconciliar a pilha
+    // nativa no RTI, cada quadro vazava 4 bytes de SP ate invadir a
+    // HRAM e congelar a ROM. O contador $10 tem de avancar muitos
+    // quadros e $11 (continuacao descartada) nunca.
+    let rom = montar_rom_nes(
+        &[
+            // RESET: SEI, CLD, pilha, NMI ligado, CLI, laço.
+            (
+                0xc000,
+                &[0x78, 0xd8, 0xa2, 0xff, 0x9a, 0xa9, 0x80, 0x8d, 0x00, 0x20, 0x58, 0x4c, 0x0b, 0xc0],
+            ),
+            // NMI: salva S, JSR sub, INC $10, RTI.
+            (0xc020, &[0xba, 0x86, 0x12, 0x20, 0x30, 0xc0, 0xe6, 0x10, 0x40]),
+            // sub: JSR truque, INC $11 (descartado), RTS.
+            (0xc030, &[0x20, 0x40, 0xc0, 0xe6, 0x11, 0x60]),
+            // truque: par = PLA/PLA/RTS; impar = TXS p/ S salvo + RTI.
+            (
+                0xc040,
+                &[
+                    0xa5, 0x10, 0x29, 0x01, 0xd0, 0x03, 0x68, 0x68, 0x60, 0xa6, 0x12, 0x9a, 0x4c,
+                    0x50, 0xc0,
+                ],
+            ),
+            // RTI do caminho TXS (INC $10 antes, como no retorno normal).
+            (0xc050, &[0xe6, 0x10, 0x40]),
+        ],
+        0xc020,
+        0xc000,
+    );
+    let (simulador, _relatorio) = gerar_semantico_e_simular(&rom, 200_000_000);
+    let quadro = simulador.ler(0xc81a) as u16 | ((simulador.ler(0xc81b) as u16) << 8);
+    assert!(quadro > 100, "quadros de logica = {quadro}");
+    assert_eq!(simulador.ler(0xc011), 0, "continuacao descartada pelo truque");
+}

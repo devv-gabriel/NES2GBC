@@ -21,6 +21,31 @@ use ines::Espelhamento;
 use crate::estado::*;
 use crate::montador::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModoApresentacaoRuntime {
+    Comprimida,
+    Refluxo,
+    Desligada,
+}
+
+#[derive(Clone, Copy)]
+pub struct CampoRuntime {
+    pub linha_relativa: u8,
+    pub coluna: u8,
+    pub largura: u8,
+    pub destino_coluna: u8,
+    pub destino_linha: u8,
+    pub altura: u8,
+}
+pub const CAMPO_RUNTIME_VAZIO: CampoRuntime = CampoRuntime {
+    linha_relativa: 0,
+    coluna: 0,
+    largura: 0,
+    destino_coluna: 0,
+    destino_linha: 0,
+    altura: 1,
+};
+
 #[derive(Clone, Copy)]
 pub struct ConfigRuntime {
     pub vetor_reset: u16,
@@ -28,7 +53,9 @@ pub struct ConfigRuntime {
     pub vetor_irq: u16,
     pub espelhamento: Espelhamento,
     pub tem_chr: bool,
-    pub quantidade_instrucoes: u16,
+    /// Bitmap (2 padroes x 32 bytes) dos tiles CHR vazios (16 bytes
+    /// zerados), calculado na geracao: faixa_layout nao varre a CHR.
+    pub chr_tiles_vazios: [u8; 64],
     pub banco_prg0: u8,
     pub banco_prg1: u8,
     pub banco_chr: u8,
@@ -39,28 +66,159 @@ pub struct ConfigRuntime {
     /// Endereco NES do tick do driver de som desacoplado da logica
     /// (etapa 5), ou 0 quando a analise nao provou o padrao e o tick
     /// continua avancando por quadro de logica, como no original.
+    /// Mapper do NES: 0 NROM, 2 UxROM, 3 CNROM (MMC1 nao gera ROM
+    /// nesta etapa; o rebaixador recusa antes).
+    pub mapper: u16,
+    /// Bancos fisicos de PRG de 16 KiB (UxROM: todos armazenados a
+    /// partir de banco_prg0; banco_prg1 = ultimo, fixo).
+    pub bancos_prg: u8,
+    /// Bancos CHR de 8 KiB (CNROM).
+    pub bancos_chr_8k: u8,
+    /// Banco MBC5 da CHR pre-convertida para o formato GBC (CNROM,
+    /// etapa 8): trocar de banco CHR vira GDMA de 8 KiB em vez de
+    /// reconverter tile a tile. 0 = sem pre-conversao (NROM/UxROM).
+    pub banco_chr_convertida: u8,
     pub tick_audio: u16,
     /// Pagina zero do contador de duracao do canal triangulo do
     /// driver (o unico estado do driver que a logica le), para o
     /// latch de fim de tick. So vale com tick_audio != 0.
     pub contador_triangulo: u8,
+    /// Teto da fila de NMI (perfil: desempenho.teto_fila_nmi).
+    /// Resolvido no PC; na ROM e so o imediato do CP.
+    pub teto_fila_nmi: u8,
+    /// Teto de ticks de audio pendentes (perfil:
+    /// desempenho.teto_ticks_audio).
+    pub teto_ticks_audio: u8,
+    /// Apresentacao da etapa 12 resolvida no PC.
+    pub apresentacao: ModoApresentacaoRuntime,
+    pub hud_linha: u8,
+    pub logo_linha: u8,
+    pub logo_ativo: bool,
+    pub hud_campos: [CampoRuntime; 12],
+    pub hud_campos_quantidade: u8,
+    pub logo_campos: [CampoRuntime; 12],
+    pub logo_campos_quantidade: u8,
+    pub tile_vazio: u8,
+    pub texto_sprite_tiles: [u8; 4],
+    pub texto_sprite_destinos: [(u8, u8); 4],
+    pub texto_sprite_quantidade: u8,
+    pub texto_sprite_atributo: u8,
+    /// Tabela NES->RGB555 gerada no PC pela politica de paleta do
+    /// perfil (etapa 13); na ROM e constante, custo zero.
+    pub paleta_rgb555: [u16; 64],
 }
 
-/// Paleta do NES aproximada em RGB555 (64 cores), para BCPS/OCPS.
-/// Formato do GBC: vermelho nos bits 0-4, verde nos 5-9 e azul nos
-/// 10-14 (o contrario do RGB555 de PC). A tabela anterior gravava o
-/// vermelho nos bits altos e o jogo saia com vermelho e azul trocados
-/// no emulador real: logo azul virava vermelho e o ceu ciano, verde.
-const PALETA_RGB555: [u16; 64] = [
-    0x294a, 0x3860, 0x4841, 0x4406, 0x3008, 0x180b, 0x000a, 0x0067,
-    0x00a4, 0x00e1, 0x0100, 0x00e0, 0x1cc0, 0x0000, 0x0000, 0x0000,
-    0x4e53, 0x6121, 0x74c6, 0x706b, 0x5851, 0x3054, 0x1093, 0x00ef,
-    0x016a, 0x01c5, 0x01e1, 0x15c0, 0x3d80, 0x0000, 0x0000, 0x0000,
-    0x77bd, 0x7669, 0x75ef, 0x7596, 0x755c, 0x597d, 0x31bd, 0x123a,
-    0x02b4, 0x030e, 0x1349, 0x3727, 0x66c7, 0x1ce7, 0x0000, 0x0000,
-    0x77bd, 0x7735, 0x76f7, 0x76da, 0x76bd, 0x6abd, 0x5add, 0x4b1c,
-    0x3f59, 0x3f76, 0x4b95, 0x5b93, 0x7354, 0x5294, 0x0000, 0x0000,
-];
+/// Referencia de cor, modelo do LCD, conversao deterministica e
+/// rede de cor moram em `rede_neural::cor` (etapa 13): fonte unica
+/// para a tabela gerada, o corpus de treino e a porta de prova.
+
+fn politica_cor(politica: perfil::PoliticaPaleta) -> rede_neural::cor::PoliticaCor {
+    match politica {
+        perfil::PoliticaPaleta::VivaLcd => rede_neural::cor::PoliticaCor::VivaLcd,
+        perfil::PoliticaPaleta::Fiel => rede_neural::cor::PoliticaCor::Fiel,
+        perfil::PoliticaPaleta::Legada => rede_neural::cor::PoliticaCor::Legada,
+    }
+}
+
+/// Tabela NES->RGB555 da politica de paleta, gerada no PC (constante
+/// na ROM, custo zero em jogo). Formato do GBC: vermelho nos bits
+/// 0-4, verde nos 5-9 e azul nos 10-14, gravado little-endian em
+/// BCPS/OCPS (byte baixo primeiro, ver aplicar_paletas).
+///
+/// Etapa 15 (relato de cor no CGB-001 apos a 13): a conversao
+/// deterministica da etapa 13 aplicava a inversa do modelo de
+/// lavagem do LCD e cortava cada canal em 0..31; nas cores
+/// saturadas o corte desloca o matiz e o brilho ($12 azul puro
+/// (0,0,31) com dE 27,4 no LCD simulado, $29 verde-limao (22,31,0)
+/// com dE 39,8). A tabela gerada agora refina cada indice pelo
+/// otimo perceptual da busca local (`melhor_candidato`, o mesmo
+/// alvo do corpus da rede de cor): nenhum indice piora no modelo
+/// declarado e o dE medio cai (viva-lcd 9,94 -> 8,69 nas 64 cores;
+/// nos 10 indices do Antarctic, 10,1 -> 8,5). Continua sendo
+/// constante gerada no PC: custo zero na ROM.
+///
+/// Com `usar_rede` (`desempenho.rede_neural = sim`) e politica nao
+/// legada, treina a rede de cor no PC e passa as sugestoes pela
+/// porta de prova; depois a tabela final fica, indice a indice,
+/// com o menor erro exato entre o refinamento deterministico e a
+/// sugestao aprovada da rede (a rede pode sugerir fora da vizinhanca
+/// da busca). Devolve tambem a linha de relatorio com os numeros
+/// medidos. Padrao do perfil: rede desligada (o refinamento ja
+/// alcanca o otimo da busca; a rede so entra onde provar ganho).
+pub fn tabela_paleta(
+    politica: perfil::PoliticaPaleta,
+    usar_rede: bool,
+) -> ([u16; 64], Option<String>) {
+    let politica = politica_cor(politica);
+    if politica == rede_neural::cor::PoliticaCor::Legada {
+        return (rede_neural::cor::tabela_deterministica(politica), None);
+    }
+    let mut tabela = [0u16; 64];
+    for indice in 0..64u8 {
+        tabela[indice as usize] =
+            rede_neural::cor::melhor_candidato(indice, politica, 0).0;
+    }
+    if !usar_rede {
+        return (tabela, None);
+    }
+    use std::sync::OnceLock;
+    static REDE: OnceLock<(rede_neural::cor::RedeCor, rede_neural::cor::RelatorioRedeCor)> =
+        OnceLock::new();
+    let (rede, treino) = REDE.get_or_init(|| {
+        let corpus = rede_neural::cor::gerar_corpus_cor();
+        rede_neural::cor::RedeCor::treinar(&corpus, 200, 13)
+    });
+    let (sugerida, porta) = rede_neural::cor::aplicar_porta(rede, politica);
+    let mut aceitas_refinamento = 0usize;
+    let mut erro_refinamento = 0.0f64;
+    let mut erro_final = 0.0f64;
+    for indice in 0..64u8 {
+        let erro_atual = rede_neural::cor::erro_cor(indice, tabela[indice as usize], politica, 0);
+        let erro_sugerido =
+            rede_neural::cor::erro_cor(indice, sugerida[indice as usize], politica, 0);
+        erro_refinamento += erro_atual;
+        if erro_sugerido < erro_atual {
+            tabela[indice as usize] = sugerida[indice as usize];
+            aceitas_refinamento += 1;
+            erro_final += erro_sugerido;
+        } else {
+            erro_final += erro_atual;
+        }
+    }
+    let relatorio = format!(
+        "rede de cor (desempenho.rede_neural = sim): corpus 3072, treino {}, held-out {} ({} epocas);          dE medio held-out rede {:.2} contra deterministica {:.2} (otimo da busca {:.2}),          rede vence em {:.1}% do held-out; porta de prova {}: {}/64 sugestoes aceitas contra a          deterministica simples (dE medio {:.2} -> {:.2}); contra o refinamento pelo otimo da busca          (etapa 15, dE medio {:.2}) a rede venceu em {}/64 indices, tabela final dE medio {:.2}.          Sugestao sem ganho exato foi descartada.",
+        treino.treino,
+        treino.held_out,
+        treino.epocas,
+        treino.erro_rede_held_out,
+        treino.erro_deterministico_held_out,
+        treino.erro_otimo_held_out,
+        treino.fracao_vitorias_held_out * 100.0,
+        politica.nome(),
+        porta.aceitas,
+        porta.erro_medio_antes,
+        porta.erro_medio_depois,
+        erro_refinamento / 64.0,
+        aceitas_refinamento,
+        erro_final / 64.0,
+    );
+    (tabela, Some(relatorio))
+}
+
+/// Tiles vazios da primeira CHR de 8 KiB (a que faixa_render usa
+/// via banco_chr): bit t do padrao p = tile t todo zerado.
+pub fn tiles_vazios_chr(chr: &[u8]) -> [u8; 64] {
+    let mut mapa = [0u8; 64];
+    for padrao in 0..2usize {
+        for tile in 0..256usize {
+            let base = padrao * 4096 + tile * 16;
+            if base + 16 <= chr.len() && chr[base..base + 16].iter().all(|b| *b == 0) {
+                mapa[padrao * 32 + tile / 8] |= 1 << (tile % 8);
+            }
+        }
+    }
+    mapa
+}
 
 pub fn montar_runtime(config: ConfigRuntime) -> Result<(Vec<u8>, BTreeMap<String, u16>), String> {
     let mut m = Montador::novo(0x0150);
@@ -70,6 +228,8 @@ pub fn montar_runtime(config: ConfigRuntime) -> Result<(Vec<u8>, BTreeMap<String
     montar_pilha_e_flags(&mut m);
     montar_memoria(&mut m, config);
     montar_ppu(&mut m, config);
+    montar_lote_vram(&mut m, config);
+    montar_lote_ram(&mut m);
     montar_video(&mut m, config);
     montar_joypad(&mut m);
 
@@ -78,15 +238,43 @@ pub fn montar_runtime(config: ConfigRuntime) -> Result<(Vec<u8>, BTreeMap<String
     // layout. Jogos grandes tem milhares de instrucoes; a tabela nao
     // caberia no banco 0 junto do runtime.
     m.rotulo("paleta_rgb555");
-    for cor in PALETA_RGB555 {
+    for cor in config.paleta_rgb555 {
         m.palavra(cor);
     }
+    // Tabelas pequenas no vao ate o alinhamento de 256 da tabela
+    // seguinte (etapa 11): 72 bytes que nao pagam pagina propria.
+    m.rotulo("mascara_bit");
+    for i in 0..8u8 { m.byte(1 << i); }
+    m.rotulo("faixa_tiles_vazios");
+    for b in config.chr_tiles_vazios { m.byte(b); }
     // Compressao horizontal 256->160 da faixa (HUD/logo): cada tile
     // fonte de 8 px vira 5 px. Por plano, a maioria ponderada da area
     // de cada pixel de destino equivale a amostrar os pixels fonte
     // 0, 2, 3, 5, 7 (os intervalos de destino sao [0,1.6), [1.6,3.2),
     // [3.2,4.8), [4.8,6.4), [6.4,8); o pixel central empata entre
     // os fonte 3 e 4 e fica com o 3, como a maioria de area). Tabela: byte do plano -> 5 bits no baixo.
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        // Refluxo (etapa 12): sem tabelas de compressao; tabelas de
+        // campos detectados no PC e rotulos ficticios para o codigo
+        // comprimido morto que continua no banco 0.
+        m.rotulo("refluxo_campos_hud");
+        for campo in config.hud_campos.iter().take(config.hud_campos_quantidade as usize) {
+            for byte in [campo.linha_relativa, campo.coluna, campo.largura, campo.destino_coluna, campo.destino_linha, campo.altura] {
+                m.byte(byte);
+            }
+        }
+        m.rotulo("refluxo_campos_logo");
+        for campo in config.logo_campos.iter().take(config.logo_campos_quantidade as usize) {
+            for byte in [campo.linha_relativa, campo.coluna, campo.largura, campo.destino_coluna, campo.destino_linha, campo.altura] {
+                m.byte(byte);
+            }
+        }
+        m.rotulo("compressao_5bits");
+        for t in 0..7 {
+            m.rotulo(&format!("compressao_28_tile{t}"));
+        }
+        m.byte(0);
+    } else {
     while m.aqui() % 256 != 0 {
         m.nop();
     }
@@ -129,6 +317,7 @@ pub fn montar_runtime(config: ConfigRuntime) -> Result<(Vec<u8>, BTreeMap<String
             m.byte(pedaco);
         }
     }
+    }
     // Tabela N/Z alinhada em 256: indice = resultado, valor = bits
     // N (bit7) e Z (bit1) do P do 6502. Flags por tabela custam
     // ~68 ciclos contra ~110 da sequencia com desvios.
@@ -142,20 +331,10 @@ pub fn montar_runtime(config: ConfigRuntime) -> Result<(Vec<u8>, BTreeMap<String
         if valor == 0 { bits |= 0x02; }
         m.byte(bits);
     }
-    // Atributo de sprite NES -> GBC (sem o banco VRAM, que depende
-    // do ctrl/tile): paleta bits0-1, flip X bit6->5, flip Y
-    // bit7->6, prioridade bit5->7.
-    while m.aqui() % 256 != 0 {
-        m.nop();
-    }
-    m.rotulo("tabela_atributo_sprite");
-    for valor in 0..=255u8 {
-        let mut bits = valor & 0x03;
-        if valor & 0x40 != 0 { bits |= 0x20; }
-        if valor & 0x80 != 0 { bits |= 0x40; }
-        if valor & 0x20 != 0 { bits |= 0x80; }
-        m.byte(bits);
-    }
+    // Atributo de sprite NES -> GBC calculado inline em aplicar_oam
+    // (etapa 11): a tabela de 256 bytes nao cabia mais no banco 0
+    // com faixa/OAM incrementais, e a conversao agora e pulada
+    // quando a OAM nao muda.
     m.finalizar()
 }
 
@@ -214,6 +393,7 @@ fn montar_inicio(m: &mut Montador, config: ConfigRuntime) {
     // Estado inicial do 6502 apos RESET.
     m.xor_r(REG_A);
     m.ldh_imm_a((NMI_PENDENTE & 0xff) as u8); // HRAM nao e limpa acima
+    m.ldh_imm_a((SPRITE0_CONDICAO & 0xff) as u8);
     m.ldh_imm_a((PPU_ESTADO & 0xff) as u8);
     m.ldh_imm_a((PPU_ALTERNANCIA & 0xff) as u8);
     m.ldh_imm_a((SPRITE0_LEITURAS & 0xff) as u8);
@@ -221,6 +401,7 @@ fn montar_inicio(m: &mut Montador, config: ConfigRuntime) {
     m.ldh_imm_a((MASCARA_LIGADA & 0xff) as u8);
     m.ldh_imm_a((MASCARA_EFETIVA & 0xff) as u8);
     m.ldh_imm_a((FAIXA_LINHA & 0xff) as u8);
+    m.ldh_imm_a((PROFUNDIDADE_JSR & 0xff) as u8);
     m.ld_mem_a(ESTADO_A);
     m.ld_mem_a(ESTADO_X);
     m.ld_mem_a(ESTADO_Y);
@@ -246,9 +427,36 @@ fn montar_inicio(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(JANELA_X0_ANTERIOR); // janela incremental: primeira copia e completa
     m.ld_r_imm(REG_A, 1);
     m.ld_mem_a(FAIXA_CONTA_SUJA);
+    m.ld_r_imm(REG_A, 0x7f); // conteudo: todas as linhas + atributo
     m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    m.ld_r_imm(REG_A, 7);
+    m.ld_mem_a(FAIXA_OPACO_FORCA); // opaco inteiro na 1a faixa
+    // Caches da faixa no banco 4 nascem lixo no hardware (a
+    // limpeza da WRAM so alcanca o banco 1 em $D000): invalida a
+    // assinatura do cache de fonte e o padrao de cada grupo, para
+    // a primeira faixa nunca acertar cache por coincidencia.
+    m.ld_r_imm(REG_A, BANCO_WRAM_FAIXA);
+    m.ldh_imm_a(0x70);
+    m.ld_r_imm(REG_A, 0xff);
+    for i in 0..3u16 {
+        m.ld_mem_a(FAIXA_CACHE + 120 + i);
+    }
+    m.ld_hl_imm(FAIXA_GRUPO_CACHE + 7);
+    m.ld_r_imm(REG_B, 12);
+    m.rotulo("inicio_invalida_grupos");
+    m.ld_r_r(REG_HL, REG_A);
+    for _ in 0..8 {
+        m.inc_hl();
+    }
+    m.dec_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "inicio_invalida_grupos");
+    m.ld_r_imm(REG_A, 1);
+    m.ldh_imm_a(0x70);
     m.ld_r_imm(REG_A, 0xff);
     m.ld_mem_a(SPRITE0_Y_CACHE);
+    // OAM incremental: buffer invalido no boot (a WRAM fixa foi
+    // limpa, mas os bancos 3/4 nao; cache novo nao confia em lixo).
+    m.ld_mem_a(OAM_ASSINATURA);
     // Paleta sombra toda preta ($0F) ate o jogo escrever a dele.
     m.ld_hl_imm(PALETA);
     m.ld_r_imm(REG_B, 32);
@@ -361,14 +569,83 @@ fn montar_inicio(m: &mut Montador, config: ConfigRuntime) {
     // Conversao da CHR ROM: plano 0/plano 1 do NES viram bytes
     // intercalados do GBC. Metade 0 -> VRAM banco 0, metade 1 -> banco 1.
     m.rotulo("converter_chr");
-    m.ld_r_imm(REG_A, config.banco_chr);
+    if config.banco_chr_convertida != 0 {
+        // CNROM: CHR ja convertida na geracao; GDMA de cada metade
+        // de 4 KiB para o banco VRAM correspondente. Origem no banco
+        // MBC5 banco_chr_convertida + (banco_chr_8k >> 1), em $4000
+        // (par) ou $6000 (impar); metade 1 fica +$1000.
+        m.ld_a_mem(MAPPER_BANCO_CHR);
+        m.srl_r(REG_A);
+        m.add_a_imm(config.banco_chr_convertida);
+        m.ld_mem_a(0x2000);
+        m.ld_a_mem(MAPPER_BANCO_CHR);
+        m.and_imm(1);
+        m.jp_cond_rotulo(COND_Z, "converter_chr_gdma_par");
+        m.ld_r_imm(REG_B, 0x60);
+        m.jp_rotulo("converter_chr_gdma");
+        m.rotulo("converter_chr_gdma_par");
+        m.ld_r_imm(REG_B, 0x40);
+        m.rotulo("converter_chr_gdma");
+        // B = byte alto da origem da metade 0. GDMA transfere no
+        // maximo 128 blocos de 16 B (HDMA5 bit7=0, bits0-6 =
+        // blocos-1): cada metade de 4 KiB vai em duas transferencias
+        // de 2 KiB.
+        for banco_vram in 0..2u8 {
+            m.ld_r_imm(REG_A, banco_vram);
+            m.ldh_imm_a(0x4f); // VBK
+            for trecho in 0..2u8 {
+                m.ld_r_r(REG_A, REG_B);
+                if trecho == 1 {
+                    m.add_a_imm(0x08);
+                }
+                m.ldh_imm_a(0x51); // HDMA1 origem alto
+                m.xor_r(REG_A);
+                m.ldh_imm_a(0x52); // HDMA2 origem baixo
+                m.ld_r_imm(REG_A, 0x80 + trecho * 0x08);
+                m.ldh_imm_a(0x53); // HDMA3 destino alto
+                m.xor_r(REG_A);
+                m.ldh_imm_a(0x54); // HDMA4 destino baixo
+                m.ld_r_imm(REG_A, 0x7f);
+                m.ldh_imm_a(0x55); // GDMA: 128 blocos = 2 KiB
+            }
+            if banco_vram == 0 {
+                m.ld_r_r(REG_A, REG_B);
+                m.add_a_imm(0x10);
+                m.ld_r_r(REG_B, REG_A);
+            }
+        }
+        m.xor_r(REG_A);
+        m.ldh_imm_a(0x4f);
+        m.ld_a_mem(BANCO_CODIGO);
+        m.ld_mem_a(0x2000);
+        m.ret();
+    }
+    // Etapa 8: o banco CHR de 8 KiB corrente (CNROM) mora em
+    // MAPPER_BANCO_CHR; dois bancos de 8 KiB por banco MBC5 de
+    // 16 KiB, origem $4000 (par) ou $6000 (impar). No NROM o estado
+    // e sempre 0 e o caminho e o mesmo de antes.
+    m.ld_a_mem(MAPPER_BANCO_CHR);
+    m.srl_r(REG_A);
+    m.add_a_imm(config.banco_chr);
     m.ld_mem_a(0x2000);
+    m.ld_a_mem(MAPPER_BANCO_CHR);
+    m.and_imm(1);
+    m.jp_cond_rotulo(COND_Z, "converter_chr_par");
+    m.ld_r_imm(REG_B, 0);
+    m.ld_de_imm(0x6000);
+    m.call_rotulo("converter_metade_chr");
+    m.ld_r_imm(REG_B, 1);
+    m.ld_de_imm(0x7000);
+    m.call_rotulo("converter_metade_chr");
+    m.jp_rotulo("converter_chr_fim");
+    m.rotulo("converter_chr_par");
     m.ld_r_imm(REG_B, 0);
     m.ld_de_imm(0x4000);
     m.call_rotulo("converter_metade_chr");
     m.ld_r_imm(REG_B, 1);
     m.ld_de_imm(0x5000);
     m.call_rotulo("converter_metade_chr");
+    m.rotulo("converter_chr_fim");
     m.xor_r(REG_A);
     m.ldh_imm_a(0x4f);
     m.ld_a_mem(BANCO_CODIGO);
@@ -473,12 +750,30 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     // Descarta o endereco de retorno nativo: o retorno e pelo RTI.
     // add sp,2 em vez de pop: BC guarda A/X residentes.
     m.add_sp_imm(2);
+    // Snapshot da pilha nativa (etapa 11): o RTI restaura PROF/SP,
+    // reconciliando quadros abandonados por PLA/PLA/RTS/TXS dentro
+    // do manipulador (vazamento que matava o soak).
+    m.ldh_a_imm((PROFUNDIDADE_JSR & 0xff) as u8);
+    m.ld_mem_a(PROF_NMI);
+    m.ld_mem_sp(SP_NMI);
+    // Empilha PC (HL) e P (E) inline (etapa 7): tres call
+    // empilhar_a com push/pop custavam ~500 T por quadro.
     m.ld_r_r(REG_A, REG_H);
-    m.call_rotulo("empilhar_a");
+    m.ldh_imm_a((TEMP2 & 0xff) as u8);
     m.ld_r_r(REG_A, REG_L);
-    m.call_rotulo("empilhar_a");
+    m.ldh_imm_a((TEMP3 & 0xff) as u8);
+    m.ld_a_mem(ESTADO_S);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_imm(REG_H, 0xc1);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
+    m.ld_hl_menos_a();
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.ld_hl_menos_a();
     m.ld_r_r(REG_A, REG_E); // P residente
-    m.call_rotulo("empilhar_a");
+    m.ld_r_r(REG_HL, REG_A);
+    m.ld_r_r(REG_A, REG_L);
+    m.dec_r(REG_A);
+    m.ld_mem_a(ESTADO_S);
     m.set_r(2, REG_E); // I = 1
     m.ld_hl_imm(config.vetor_nmi);
     m.jp_rotulo("despachar");
@@ -506,7 +801,7 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_NZ, "vblank_para_fila");
     m.ldh_a_imm((NMI_PENDENTE & 0xff) as u8);
     m.and_imm(0x3f);
-    m.cp_imm(TETO_FILA_NMI);
+    m.cp_imm(config.teto_fila_nmi);
     m.jp_cond_rotulo(COND_NC, "vblank_contador_cheio");
     m.ldh_a_imm((NMI_PENDENTE & 0xff) as u8);
     m.inc_r(REG_A); // contagem < teto: nao alcanca os bits do tick
@@ -514,7 +809,7 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.jp_rotulo("vblank_contador_cheio");
     m.rotulo("vblank_para_fila");
     m.ld_a_mem(NMI_FILA);
-    m.cp_imm(TETO_FILA_NMI);
+    m.cp_imm(config.teto_fila_nmi);
     m.jp_cond_rotulo(COND_NC, "vblank_contador_cheio");
     m.inc_r(REG_A);
     m.ld_mem_a(NMI_FILA);
@@ -542,7 +837,7 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
         // So A: BC/DE guardam o estado residente do codigo
         // interrompido e nao estao salvos neste ponto da IRQ.
         m.ld_a_mem(TICKS_AUDIO_PENDENTES);
-        m.cp_imm(3);
+        m.cp_imm(config.teto_ticks_audio);
         m.jp_cond_rotulo(COND_NC, "vblank_tick_pronto");
         m.inc_r(REG_A);
         m.ld_mem_a(TICKS_AUDIO_PENDENTES);
@@ -645,7 +940,7 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     // no topo (WY=0, corte LY=24); logo em WY=16 (corte LY=40)
     // com o Konami do BG acima dela.
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.jp_cond_rotulo(COND_Z, "vblank_faixa_logo");
     m.xor_r(REG_A);
     m.ldh_imm_a(0x4a); // WY = 0
@@ -658,7 +953,7 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_imm(REG_A, 16);
     m.ldh_imm_a(0x4a); // WY = 16
     m.ld_r_imm(REG_A, 16);
-    m.ldh_imm_a(0x45); // LYC = 16: STAT poe tiles com sinal
+    m.ldh_imm_a(0x45); // LYC = 16: STAT comeca a faixa do logo
     m.rotulo("vblank_faixa_posicao_pronta");
     m.ldh_a_imm(0x40);
     m.or_imm(0x60); // Window ligada, mapa $9C00
@@ -671,15 +966,35 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     // pista no banco 0 e a partida virava padrao azul.
     m.ld_r_r(REG_B, REG_A);
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.ld_r_r(REG_A, REG_B);
     m.jp_cond_rotulo(COND_Z, "vblank_faixa_tiles_sem_sinal");
-    m.res_r(4, REG_A);
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.set_r(4, REG_A); // refluxo: tiles CHR sem sinal
+    } else {
+        m.res_r(4, REG_A);
+    }
     m.jp_rotulo("vblank_faixa_tiles_pronto");
     m.rotulo("vblank_faixa_tiles_sem_sinal");
     m.set_r(4, REG_A);
     m.rotulo("vblank_faixa_tiles_pronto");
-    m.res_r(0, REG_A); // BG sempre sobre sprite na faixa
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        // HUD: bit0=1 para o texto em sprite (km) aparecer sobre a
+        // Window; atributos da Window tem prioridade BG. Logo:
+        // bit0=0, nenhum sprite vaza sobre o logo.
+        m.ld_r_r(REG_B, REG_A);
+        m.ld_a_mem(FAIXA_LINHA);
+        m.cp_imm(config.logo_linha);
+        m.ld_r_r(REG_A, REG_B);
+        m.jp_cond_rotulo(COND_Z, "vblank_refluxo_bit0_logo");
+        m.set_r(0, REG_A);
+        m.jp_rotulo("vblank_refluxo_bit0_pronto");
+        m.rotulo("vblank_refluxo_bit0_logo");
+        m.res_r(0, REG_A);
+        m.rotulo("vblank_refluxo_bit0_pronto");
+    } else {
+        m.res_r(0, REG_A); // BG sempre sobre sprite na faixa
+    }
     m.ldh_imm_a(0x40);
     m.jp_rotulo("vblank_hud_pronto");
     m.rotulo("vblank_sem_hud");
@@ -793,12 +1108,19 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(FAIXA_PENDENTE);
     m.and_imm(0x0f);
     m.jp_cond_rotulo(COND_Z, "vblank_sem_faixa");
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.call_rotulo("transferir_refluxo_gdma");
+        m.ld_a_mem(FAIXA_PENDENTE);
+        m.and_imm(0xd0);
+        m.ld_mem_a(FAIXA_PENDENTE);
+        m.jp_rotulo("vblank_faixa_transferida");
+    }
     m.ld_a_mem(FAIXA_PENDENTE);
     m.and_imm(0x07);
     m.jp_cond_rotulo(COND_Z, "vblank_faixa_so_mapa");
     m.call_rotulo("transferir_faixa_tiles_gdma");
     m.rotulo("vblank_faixa_so_mapa");
-    if config.tem_chr {
+    if config.tem_chr || config.apresentacao == ModoApresentacaoRuntime::Refluxo {
         m.ld_a_mem(FAIXA_PENDENTE);
         m.bit_r(3, REG_A);
         m.jp_cond_rotulo(COND_Z, "vblank_faixa_transferida");
@@ -951,17 +1273,19 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.or_r(REG_A);
     m.jp_cond_rotulo(COND_Z, "stat_corte_faixa");
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.jp_cond_rotulo(COND_NZ, "stat_corte_faixa");
     m.ldh_a_imm(0x44); // LY
-    m.cp_imm(40);
+    m.cp_imm(if config.apresentacao == ModoApresentacaoRuntime::Refluxo { 48 } else { 40 });
     m.jp_cond_rotulo(COND_NC, "stat_corte_faixa");
     m.ldh_a_imm(0x40);
-    m.res_r(4, REG_A);
+    if config.apresentacao != ModoApresentacaoRuntime::Refluxo {
+        m.res_r(4, REG_A);
+    }
     m.res_r(0, REG_A);
     m.ldh_imm_a(0x40);
-    m.ld_r_imm(REG_A, 40);
-    m.ldh_imm_a(0x45); // LYC = 40
+    m.ld_r_imm(REG_A, if config.apresentacao == ModoApresentacaoRuntime::Refluxo { 48 } else { 40 });
+    m.ldh_imm_a(0x45); // LYC = fim da faixa do logo
     m.pop_af();
     m.reti();
     m.rotulo("stat_corte_faixa");
@@ -977,8 +1301,26 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.or_r(REG_A);
     m.jp_cond_rotulo(COND_Z, "stat_sem_split");
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.jp_cond_rotulo(COND_NZ, "stat_split_partida");
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        // Copyright em LY48-63 com SCY32; menu a partir de LY64
+        // com SCY40 (sobe 8 px, LEVEL 3 inteiro em 144 px).
+        m.ldh_a_imm(0x44);
+        m.cp_imm(64);
+        m.jp_cond_rotulo(COND_NC, "stat_logo_menu");
+        m.ld_r_imm(REG_A, 32);
+        m.ldh_imm_a(0x42);
+        m.ld_r_imm(REG_A, 64);
+        m.ldh_imm_a(0x45);
+        m.jp_rotulo("stat_sem_split");
+        m.rotulo("stat_logo_menu");
+        m.ld_r_imm(REG_A, 40);
+        m.ldh_imm_a(0x42);
+        m.ld_r_imm(REG_A, 255);
+        m.ldh_imm_a(0x45);
+        m.jp_rotulo("stat_sem_split");
+    }
     m.ld_r_imm(REG_A, 40);
     m.ldh_imm_a(0x42); // SCY
     m.jp_rotulo("stat_sem_split");
@@ -1018,6 +1360,11 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.push_af();
     m.push_bc();
     m.push_de();
+    // Snapshot da pilha nativa do tick (etapa 11): fim_tick_audio
+    // restaura PROF/SP antes dos pops, mesmo motivo do NMI.
+    m.ldh_a_imm((PROFUNDIDADE_JSR & 0xff) as u8);
+    m.ld_mem_a(PROF_TICK);
+    m.ld_mem_sp(SP_TICK);
     m.ld_hl_imm(config.tick_audio);
     m.jp_rotulo("despachar");
     // Fim do tick: trava o latch se o contador do triangulo chegou
@@ -1047,6 +1394,15 @@ fn montar_verificar_interrupcao(m: &mut Montador, config: ConfigRuntime) {
     m.or_imm(0x80); // ainda ha tick devido: fronteira entrega o proximo
     m.ldh_imm_a((NMI_PENDENTE & 0xff) as u8);
     m.rotulo("fim_tick_sem_pendente");
+    // Reconcilia a pilha nativa com o snapshot da entrega (etapa
+    // 11): quadros abandonados dentro do tick nao vazam.
+    m.ld_a_mem(PROF_TICK);
+    m.ldh_imm_a((PROFUNDIDADE_JSR & 0xff) as u8);
+    m.ld_a_mem(SP_TICK);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_a_mem(SP_TICK + 1);
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_sp_hl();
     m.pop_de();
     m.pop_bc();
     m.pop_af();
@@ -1065,10 +1421,130 @@ fn montar_despachante(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(BANCO_CODIGO);
     m.jp_hl();
 
+    // Chamada entre bancos com retorno nativo (etapa 7). Entrada por
+    // CALL do JSR rebaixado: A = banco destino, HL = destino, pilha
+    // nativa [retorno chamador][retorno-1 do NES], PROFUNDIDADE_JSR
+    // ja incrementada. Guarda retorno chamador e banco chamador nas
+    // pilhas paralelas indexadas pela profundidade, troca o topo da
+    // pilha pelo trampolim de retorno e salta: o RTS da sub-rotina
+    // ve o mesmo formato [R][V] do JSR no mesmo banco, confere V e
+    // RET cai no trampolim, que restaura banco e continua no
+    // chamador. di/ei porque o rascunho e unico: uma interrupcao no
+    // meio com JSR entre bancos no manipulador sobrescreveria o
+    // destino guardado. A janela e curta (~120 T) e as flags de
+    // interrupcao travam, entao nada se perde.
+    m.rotulo("chamar_banco");
+    m.di();
+    m.ld_mem_a(CHAMAR_BANCO_TEMP);
+    m.ld_r_r(REG_A, REG_L);
+    m.ld_mem_a(CHAMAR_DESTINO_TEMP);
+    m.ld_r_r(REG_A, REG_H);
+    m.ld_mem_a(CHAMAR_DESTINO_TEMP + 1);
+    m.ldh_a_imm((PROFUNDIDADE_JSR & 0xff) as u8);
+    m.cp_imm(41);
+    m.jp_cond_rotulo(COND_C, "chamar_banco_ok");
+    // Profundidade alem das pilhas paralelas: a pilha nativa em HRAM
+    // estouraria muito antes; parar visivel em vez de corromper.
+    m.rotulo("chamar_banco_estouro");
+    m.halt();
+    m.jp_rotulo("chamar_banco_estouro");
+    m.rotulo("chamar_banco_ok");
+    // RETORNO_PILHA_JSR[profundidade] = retorno chamador (topo).
+    // O banco chamador vai no quadro nativo do JSR e o RTS o
+    // restaura antes de saltar para o trampolim.
+    m.pop_hl();
+    m.ld_r_r(REG_A, REG_L);
+    m.ld_mem_a(CHAMAR_DESTINO_TEMP + 2);
+    m.ld_r_r(REG_A, REG_H);
+    m.ld_mem_a(CHAMAR_DESTINO_TEMP + 3);
+    m.ldh_a_imm((PROFUNDIDADE_JSR & 0xff) as u8);
+    m.add_a_r(REG_A);
+    m.add_a_imm((RETORNO_PILHA_JSR & 0xff) as u8);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_imm(REG_H, (RETORNO_PILHA_JSR >> 8) as u8);
+    m.ld_a_mem(CHAMAR_DESTINO_TEMP + 2);
+    m.ld_hl_mais_a();
+    m.ld_a_mem(CHAMAR_DESTINO_TEMP + 3);
+    m.ld_r_r(REG_HL, REG_A);
+    // Topo da pilha vira o trampolim; troca de banco e salta.
+    m.ld_hl_rotulo("retorno_trampolim_banco");
+    m.push_hl();
+    m.ld_a_mem(CHAMAR_BANCO_TEMP);
+    m.ld_mem_a(0x2000);
+    m.ldh_imm_a((BANCO_CODIGO & 0xff) as u8);
+    m.ld_a_mem(CHAMAR_DESTINO_TEMP);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_a_mem(CHAMAR_DESTINO_TEMP + 1);
+    m.ld_r_r(REG_H, REG_A);
+    m.ei();
+    m.jp_hl();
+    // Retorno do JSR entre bancos: o RTS ja restaurou o banco do
+    // chamador e decrementou a profundidade, entao o slot do
+    // retorno e profundidade+1.
+    // Cauda do RTS nativo (etapa 7): A = banco do chamador,
+    // HL = retorno nativo ou trampolim, interrupcoes desligadas.
+    m.rotulo("retorno_rts");
+    m.ld_mem_a(0x2000);
+    m.ldh_imm_a((BANCO_CODIGO & 0xff) as u8);
+    m.ei();
+    m.jp_hl();
+    m.rotulo("retorno_trampolim_banco");
+    m.ldh_a_imm((PROFUNDIDADE_JSR & 0xff) as u8);
+    m.inc_r(REG_A);
+    m.add_a_r(REG_A);
+    m.add_a_imm((RETORNO_PILHA_JSR & 0xff) as u8);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_imm(REG_H, (RETORNO_PILHA_JSR >> 8) as u8);
+    m.ld_a_hl_mais();
+    m.ld_r_r(REG_H, REG_HL);
+    m.ld_r_r(REG_L, REG_A);
+    m.jp_hl();
+
     // HL = endereco do NES. Busca linear na tabela (5 bytes por entrada:
     // NES u16, GBC u16, banco), que vive em bancos proprios a partir de
     // config.banco_tabela, 3276 entradas por banco. Nao achou = codigo
     // nao descoberto: paramos de forma visivel em vez de executar lixo.
+
+    // JSR/RTS simples provado (etapa 11): sub-rotina sem pilha,
+    // sem truque de RTS e sem salto de cauda usa quadro nativo
+    // [retorno][banco chamador][sentinela $FFFF]. Entrada:
+    // A = banco destino, HL = destino, pilha [retorno chamador].
+    m.rotulo("chamar_simples");
+    // di/ei: o rascunho do banco e unico; um VBlank no meio com
+    // JSR simples no manipulador sobrescreveria o destino. O
+    // destino vai na pilha (quadro [sentinela][banco][destino]
+    // [retorno]), sem gravar/recarregar HL nos rascunhos.
+    m.di();
+    m.ld_mem_a(CHAMAR_BANCO_TEMP);
+    m.push_hl(); // destino
+    m.ldh_a_imm((BANCO_CODIGO & 0xff) as u8);
+    m.push_af(); // banco chamador (A; F rascunho)
+    m.ld_hl_imm(0xffff);
+    m.push_hl(); // sentinela
+    m.ld_a_mem(CHAMAR_BANCO_TEMP);
+    m.ld_mem_a(0x2000);
+    m.ldh_imm_a((BANCO_CODIGO & 0xff) as u8);
+    m.ld_hl_sp_mais(4);
+    m.ld_a_hl_mais();
+    m.ld_r_r(REG_H, REG_HL);
+    m.ld_r_r(REG_L, REG_A);
+    m.ei();
+    m.jp_hl();
+    // RTS simples: pilha [sentinela][banco chamador][retorno].
+    // Desempilha o par emulado (S += 2) e volta no banco certo.
+    // BC/DE (estado residente) preservados; A/HL rascunho.
+    m.rotulo("retorno_simples");
+    m.pop_hl(); // sentinela (provada na geracao)
+    m.pop_af(); // banco chamador em A
+    m.ld_mem_a(0x2000);
+    m.ldh_imm_a((BANCO_CODIGO & 0xff) as u8);
+    m.ld_a_mem(ESTADO_S);
+    m.add_a_imm(2);
+    m.ld_mem_a(ESTADO_S);
+    m.inc_sp();
+    m.inc_sp(); // descarta o destino guardado
+    m.pop_hl(); // retorno chamador
+    m.jp_hl();
     m.rotulo("despachar");
     // Cache direto de 32 entradas de 5 bytes (tag NES lo/hi, banco,
     // destino GBC lo/hi; banco 0 = vazia), indice (L xor H) & 31.
@@ -1080,6 +1556,12 @@ fn montar_despachante(m: &mut Montador, config: ConfigRuntime) {
     m.ldh_imm_a((TEMP0 & 0xff) as u8);
     m.ld_r_r(REG_A, REG_H);
     m.ldh_imm_a((TEMP1 & 0xff) as u8);
+    if config.mapper == 2 {
+        // UxROM: o mesmo endereco em bancos diferentes e codigo
+        // diferente; o cache so-endereco mentiria. Sem cache, a
+        // tabela por banco decide (custo declarado da etapa 8).
+        m.jp_rotulo("despachar_sem_cache");
+    }
     m.xor_r(REG_L);
     m.and_imm(0x1f);
     m.ld_r_r(REG_L, REG_A); // L = indice (o NES esta nos TEMP)
@@ -1123,16 +1605,47 @@ fn montar_despachante(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_A, REG_H);
     m.cp_imm(0x80);
     m.jp_cond_rotulo(COND_C, "despachar_armadilha_sem_endereco");
-    // Banco da tabela = banco_tabela + (indice >> 12); indice>>12 = H>>4
-    // com H ja sem o bit 15 (endereco >= $8000).
-    m.and_imm(0x7f);
-    m.ld_r_r(REG_H, REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.add_a_imm(config.banco_tabela);
-    m.ld_mem_a(0x2000);
+    if config.mapper == 2 {
+        // Tabela por banco PRG: indice = banco*16K + (endereco &
+        // $3FFF) na janela comutavel, bancos_prg*16K + (endereco &
+        // $3FFF) na fixa. Banco da tabela = banco_tabela +
+        // (indice >> 12) = base + banco*4 + ((H >> 4) & 3).
+        m.cp_imm(0xc0);
+        m.jp_cond_rotulo(COND_C, "despachar_uxrom_comutavel");
+        m.ld_r_imm(REG_A, config.banco_tabela + config.bancos_prg * 4);
+        m.jp_rotulo("despachar_uxrom_soma");
+        m.rotulo("despachar_uxrom_comutavel");
+        m.ld_a_mem(MAPPER_BANCO_PRG);
+        m.add_a_r(REG_A);
+        m.add_a_r(REG_A);
+        m.add_a_imm(config.banco_tabela);
+        m.rotulo("despachar_uxrom_soma");
+        m.ld_mem_a(DESP_TEMP_BANCO);
+        m.ld_r_r(REG_A, REG_H);
+        m.srl_r(REG_A);
+        m.srl_r(REG_A);
+        m.srl_r(REG_A);
+        m.srl_r(REG_A);
+        m.and_imm(0x03);
+        m.ld_hl_imm(DESP_TEMP_BANCO);
+        m.add_a_r(REG_HL);
+        m.ld_mem_a(0x2000);
+        m.ldh_a_imm((TEMP0 & 0xff) as u8);
+        m.ld_r_r(REG_L, REG_A);
+        m.ldh_a_imm((TEMP1 & 0xff) as u8);
+        m.ld_r_r(REG_H, REG_A);
+    } else {
+        // Banco da tabela = banco_tabela + (indice >> 12); indice>>12 = H>>4
+        // com H ja sem o bit 15 (endereco >= $8000).
+        m.and_imm(0x7f);
+        m.ld_r_r(REG_H, REG_A);
+        m.srl_r(REG_A);
+        m.srl_r(REG_A);
+        m.srl_r(REG_A);
+        m.srl_r(REG_A);
+        m.add_a_imm(config.banco_tabela);
+        m.ld_mem_a(0x2000);
+    }
     // HL = $4000 | ((indice & $0FFF) << 2). rascunho dedicado:
     // B/C/D/E guardam o estado residente do 6502.
     m.ld_r_r(REG_A, REG_L);
@@ -1166,6 +1679,9 @@ fn montar_despachante(m: &mut Montador, config: ConfigRuntime) {
     m.ldh_imm_a((TEMP2 & 0xff) as u8);
     m.ld_r_r(REG_A, REG_HL); // GBC hi
     m.ldh_imm_a((TEMP3 & 0xff) as u8);
+    if config.mapper == 2 {
+        m.jp_rotulo("despachar_final");
+    }
     // Preenche a entrada do cache com o destino resolvido.
     m.ldh_a_imm((TEMP0 & 0xff) as u8);
     m.ld_r_r(REG_L, REG_A);
@@ -1189,6 +1705,7 @@ fn montar_despachante(m: &mut Montador, config: ConfigRuntime) {
     m.ld_hl_mais_a();
     m.ldh_a_imm((TEMP3 & 0xff) as u8);
     m.ld_r_r(REG_HL, REG_A);
+    m.rotulo("despachar_final");
     m.ld_a_mem(DESP_TEMP_BANCO);
     m.ld_mem_a(0x2000);
     m.ldh_imm_a((BANCO_CODIGO & 0xff) as u8);
@@ -1411,12 +1928,26 @@ fn montar_memoria(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_C, "ler_io");
     m.cp_imm(0x80);
     m.jp_cond_rotulo(COND_C, "ler_sram");
-    // PRG ROM: banco 2 ($8000) ou 3 ($C000), janela $4000-$7FFF.
-    m.ld_r_imm(REG_B, config.banco_prg0);
-    m.ld_r_r(REG_A, REG_H);
-    m.cp_imm(0xc0);
-    m.jp_cond_rotulo(COND_C, "ler_rom_banco");
-    m.ld_r_imm(REG_B, config.banco_prg1);
+    // PRG ROM: janela $4000-$7FFF do MBC5. UxROM: $8000-$BFFF le do
+    // banco comutavel corrente (base + MAPPER_BANCO_PRG), $C000 do
+    // ultimo fixo. NROM/CNROM: bancos fixos prg0/prg1.
+    if config.mapper == 2 {
+        m.ld_r_r(REG_A, REG_H);
+        m.cp_imm(0xc0);
+        m.jp_cond_rotulo(COND_NC, "ler_rom_fixo");
+        m.ld_a_mem(MAPPER_BANCO_PRG);
+        m.add_a_imm(config.banco_prg0);
+        m.ld_r_r(REG_B, REG_A);
+        m.jp_rotulo("ler_rom_banco");
+        m.rotulo("ler_rom_fixo");
+        m.ld_r_imm(REG_B, config.banco_prg1);
+    } else {
+        m.ld_r_imm(REG_B, config.banco_prg0);
+        m.ld_r_r(REG_A, REG_H);
+        m.cp_imm(0xc0);
+        m.jp_cond_rotulo(COND_C, "ler_rom_banco");
+        m.ld_r_imm(REG_B, config.banco_prg1);
+    }
     m.rotulo("ler_rom_banco");
     // DI/EI: o PC esta no banco 0, mas quem chamou pode estar em
     // $4000-$7FFF; interromper com o banco da PRG mapeado faria o
@@ -1484,7 +2015,62 @@ fn montar_memoria(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_C, "escrever_io");
     m.cp_imm(0x80);
     m.jp_cond_rotulo(COND_C, "escrever_sram");
-    m.ret(); // escrita em ROM: mapper 0 nao tem registrador
+    if config.mapper == 2 || config.mapper == 3 {
+        m.jp_rotulo("escrever_mapper");
+    } else {
+        m.ret(); // escrita em ROM: mapper 0 nao tem registrador
+    }
+    // escrever_mapper (etapa 8): HL = endereco $8000-$FFFF,
+    // TEMP1 = valor escrito. Conflito de barramento UxROM/CNROM:
+    // efetivo = valor & byte da ROM no endereco (TEMP0; TEMP1 fica
+    // com o valor original para o RMW conferir as flags).
+    // Destroi BC/DE/HL; quem chama preserva o estado residente.
+    m.rotulo("escrever_mapper");
+    if config.mapper == 2 || config.mapper == 3 {
+        m.push_hl();
+        m.call_rotulo("ler_interno");
+        m.pop_hl();
+        m.ld_r_r(REG_B, REG_A);
+        m.ld_a_mem(TEMP1);
+        m.and_r(REG_B);
+        m.ld_mem_a(TEMP0);
+        if config.mapper == 2 {
+            m.and_imm(config.bancos_prg - 1);
+            m.ld_mem_a(MAPPER_BANCO_PRG);
+            m.ret();
+        } else {
+            m.and_imm(config.bancos_chr_8k - 1);
+            m.ld_r_r(REG_B, REG_A);
+            m.ld_a_mem(MAPPER_BANCO_CHR);
+            m.cp_r(REG_B);
+            m.ret_cond(COND_Z); // mesmo banco: nada a reconverter
+            m.ld_r_r(REG_A, REG_B);
+            m.ld_mem_a(MAPPER_BANCO_CHR);
+            // Reconversao do banco CHR de 8 KiB inteiro para a VRAM.
+            // Com a LCD ligada espera o VBlank e desliga: escrever
+            // VRAM no modo 3 e ignorado no hardware. Troca no meio
+            // da varredura (split CHR) nao e suportada — declarado.
+            m.ldh_a_imm(0x40);
+            m.ld_mem_a(MAPPER_LCDC_SALVO);
+            m.bit_r(7, REG_A);
+            m.jp_cond_rotulo(COND_Z, "mapper_chr_converte");
+            m.rotulo("mapper_chr_espera_vblank");
+            m.ldh_a_imm(0x44);
+            m.cp_imm(144);
+            m.jp_cond_rotulo(COND_C, "mapper_chr_espera_vblank");
+            m.xor_r(REG_A);
+            m.ldh_imm_a(0x40);
+            m.call_rotulo("converter_chr");
+            m.ld_a_mem(MAPPER_LCDC_SALVO);
+            m.ldh_imm_a(0x40);
+            m.ret();
+            m.rotulo("mapper_chr_converte");
+            m.call_rotulo("converter_chr");
+            m.ret();
+        }
+    } else {
+        m.ret();
+    }
     m.rotulo("escrever_ram");
     m.ld_r_r(REG_A, REG_H);
     m.and_imm(0x07);
@@ -1528,6 +2114,57 @@ fn montar_memoria(m: &mut Montador, config: ConfigRuntime) {
     m.call_rotulo("aplicar_apu"); // L=$15: gate off dos desabilitados
     m.ret();
     m.rotulo("escrever_dma_oam");
+    // OAM incremental exata: com a assinatura do buffer igual a
+    // atual, compara a fonte direta (RAM/SRAM) com a sombra byte
+    // a byte. Identica: pula copia, conversao e o sujo do video
+    // (a condicao do sprite 0 nao e zerada: ela so depende da
+    // mascara e do Y do sprite 0, e escrita de mascara/$2004
+    // zera o cache; com a OAM identica ele continua exato).
+    // Diferente na primeira divergencia: copia completa pelo
+    // caminho de sempre. Sem hash: nenhuma colisao possivel.
+    // Assinatura diferente ou pagina generica (ROM/PPU/APU):
+    // copia direta, sem comparar (a conversao vai rodar de
+    // qualquer jeito e comparar custaria mais que copiar).
+    m.call_rotulo("oam_assinatura_atual");
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(OAM_ASSINATURA);
+    m.cp_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "dma_copia");
+    m.ld_a_mem(TEMP1);
+    m.cp_imm(0x20);
+    m.jr_cond_rotulo(COND_C, "dma_compara_ram");
+    m.cp_imm(0x60);
+    m.jp_cond_rotulo(COND_C, "dma_copia");
+    m.cp_imm(0x80);
+    m.jp_cond_rotulo(COND_NC, "dma_copia");
+    m.add_a_imm(0x40); // SRAM $6000-$7FFF -> $A000-$BFFF
+    m.jr_rotulo("dma_compara");
+    m.rotulo("dma_compara_ram");
+    m.and_imm(0x07);
+    m.or_imm(0xc0);
+    m.rotulo("dma_compara");
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_r_imm(REG_L, 0);
+    m.ld_de_imm(OAM_NES);
+    // Comparacao exata byte a byte com saida na primeira
+    // divergencia (etapa 11): no caminho identico custa os
+    // mesmos 32 T/byte do XOR acumulado anterior, mas nao
+    // compara ate 31 bytes a mais quando a OAM mudou no inicio
+    // do bloco. Sem hash: nenhuma colisao possivel.
+    m.ld_r_imm(REG_B, 16); // 16 blocos de 16 bytes = 256 (alcance do JR)
+    m.rotulo("dma_compara_laco");
+    for _ in 0..16 {
+        m.ld_a_de();
+        m.inc_r(REG_E);
+        m.cp_r(REG_HL);
+        m.jr_cond_rotulo(COND_NZ, "dma_diferente");
+        m.inc_r(REG_L);
+    }
+    m.dec_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "dma_compara_laco");
+    m.ret(); // identica e assinatura igual: nada a fazer
+    m.rotulo("dma_diferente");
+    m.rotulo("dma_copia");
     // Copia a pagina TEMP1<<8 para a sombra OAM, byte a byte pelo mapa
     // do NES (funciona para RAM e ROM). O jogo perde ~513 ciclos no
     // hardware; aqui a copia e imediata (sem precisao de ciclos).
@@ -1549,19 +2186,17 @@ fn montar_memoria(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_H, REG_A);
     m.ld_r_imm(REG_L, 0);
     m.ld_de_imm(OAM_NES);
-    m.ld_r_imm(REG_B, 0); // 256 bytes
+    m.ld_r_imm(REG_B, 16); // 16 voltas de 16 bytes = 256
     m.rotulo("dma_direto_laco");
-    for _ in 0..8 {
+    for _ in 0..16 {
         m.ld_a_hl_mais();
         m.ld_de_a();
         // Destino OAM_NES e alinhado em pagina e sao 256 bytes:
         // inc e basta (o wrap final nao e usado).
         m.inc_r(REG_E);
     }
-    m.ld_r_r(REG_A, REG_B);
-    m.sub_imm(8);
-    m.ld_r_r(REG_B, REG_A);
-    m.jp_cond_rotulo(COND_NZ, "dma_direto_laco");
+    m.dec_r(REG_B);
+    m.jr_cond_rotulo(COND_NZ, "dma_direto_laco");
     m.jp_rotulo("dma_fim");
     m.rotulo("dma_generico");
     m.ld_a_mem(TEMP1);
@@ -1583,6 +2218,11 @@ fn montar_memoria(m: &mut Montador, config: ConfigRuntime) {
     m.dec_r(REG_B);
     m.jp_cond_rotulo(COND_NZ, "dma_laco");
     m.rotulo("dma_fim");
+    m.xor_r(REG_A);
+    m.ldh_imm_a((SPRITE0_CONDICAO & 0xff) as u8);
+    // O buffer convertido nao reflete (ainda) a sombra nova.
+    m.ld_r_imm(REG_A, 0xff);
+    m.ld_mem_a(OAM_ASSINATURA);
     m.ld_a_mem(VIDEO_SUJO);
     m.or_imm(0x11);
     m.ld_mem_a(VIDEO_SUJO);
@@ -1603,21 +2243,41 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.xor_r(REG_A);
     m.ret();
     m.rotulo("ler_ppu_estado");
+    // Etapa 7: preserva BC/DE (estado residente) usando A/HL e
+    // TEMP2/TEMP3 da HRAM; o shim vira salto de cauda, sem
+    // push/call/pop por leitura. O laco de espera do split le
+    // $2002 dezenas de vezes por quadro.
     // Caminho rapido: sprite 0 ja travado (bit6) ou renderizacao
     // desligada nao mudam com a leitura; so limpa alternancia e o
-    // bit7 da sombra. O laco de espera do split le $2002 dezenas de
-    // vezes por quadro e a conta completa custava ~4% da partida.
+    // bit7 da sombra.
     m.ldh_a_imm((PPU_ESTADO & 0xff) as u8);
-    m.ld_r_r(REG_B, REG_A);
+    m.ldh_imm_a((TEMP2 & 0xff) as u8); // estado a devolver
     m.bit_r(6, REG_A);
-    m.jr_cond_rotulo(COND_NZ, "ler_ppu_estado_fim");
+    m.jp_cond_rotulo(COND_NZ, "ler_ppu_estado_fim");
+    // Condicao do hit em cache (etapa 7): mascara e Y do sprite 0
+    // so mudam por escrever_ppu_mascara/DMA/$2004, que invalidam.
+    m.ldh_a_imm((SPRITE0_CONDICAO & 0xff) as u8);
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_Z, "sprite0_condicao_calcula");
+    m.cp_imm(2);
+    m.jp_cond_rotulo(COND_Z, "ler_ppu_estado_fim");
+    m.jr_rotulo("sprite0_leituras");
+    m.rotulo("sprite0_condicao_calcula");
     m.ld_a_mem(PPU_MASCARA);
     m.and_imm(0x18);
     m.cp_imm(0x18);
-    m.jr_cond_rotulo(COND_NZ, "ler_ppu_estado_fim");
+    m.jr_cond_rotulo(COND_NZ, "sprite0_condicao_impossivel");
     m.ld_a_mem(OAM_NES);
     m.cp_imm(239);
-    m.jr_cond_rotulo(COND_NC, "ler_ppu_estado_fim");
+    m.jr_cond_rotulo(COND_NC, "sprite0_condicao_impossivel");
+    m.ld_r_imm(REG_A, 1);
+    m.ldh_imm_a((SPRITE0_CONDICAO & 0xff) as u8);
+    m.jr_rotulo("sprite0_leituras");
+    m.rotulo("sprite0_condicao_impossivel");
+    m.ld_r_imm(REG_A, 2);
+    m.ldh_imm_a((SPRITE0_CONDICAO & 0xff) as u8);
+    m.jp_rotulo("ler_ppu_estado_fim");
+    m.rotulo("sprite0_leituras");
     // Sprite 0 hit aproximado: BG e sprites ligados (os dois, como
     // no hardware), sprite 0 dentro da tela e LY passou do topo
     // dele. Y >= 239 e sprite escondido (o padrao $FF nao pode
@@ -1634,71 +2294,77 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     // Limiar em cache: a divisao por 5 a cada leitura custava
     // centenas de ciclos por volta do laco.
     m.ld_a_mem(OAM_NES);
-    m.ld_r_r(REG_C, REG_A);
+    m.ld_r_r(REG_L, REG_A);
     m.ldh_a_imm((SPRITE0_Y_CACHE & 0xff) as u8);
-    m.cp_r(REG_C);
+    m.cp_r(REG_L);
     m.jr_cond_rotulo(COND_Z, "sprite0_limiar_cache");
-    m.ld_r_r(REG_A, REG_C);
+    m.ld_r_r(REG_A, REG_L);
     m.ldh_imm_a((SPRITE0_Y_CACHE & 0xff) as u8);
     // Limiar em linhas do GBC: (Y+1) * 144/240 = (Y+1)*3/5.
+    // HL = (Y+1)*3 (9 bits); divide por 5 subtraindo, quociente
+    // em TEMP3 (maximo 144). So no cache miss.
     m.inc_r(REG_A);
-    m.ld_r_r(REG_C, REG_A);
-    m.add_a_r(REG_C);
-    m.add_a_r(REG_C); // A = (Y+1)*3 (pode passar de 255: usa carry)
-    m.ld_r_r(REG_C, REG_A);
-    m.ld_r_imm(REG_D, 0);
+    m.ld_r_r(REG_L, REG_A);
+    m.add_a_r(REG_L);
+    m.add_a_r(REG_L);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_imm(REG_H, 0);
     m.jr_cond_rotulo(COND_NC, "sprite0_sem_carry");
-    m.ld_r_imm(REG_D, 1);
+    m.ld_r_imm(REG_H, 1);
     m.rotulo("sprite0_sem_carry");
-    // Divide DC por 5 subtraindo; quociente em E (maximo 144).
-    m.ld_r_imm(REG_E, 0);
+    m.xor_r(REG_A);
+    m.ldh_imm_a((TEMP3 & 0xff) as u8);
     m.rotulo("sprite0_divide");
-    m.ld_r_r(REG_A, REG_C);
+    m.ld_r_r(REG_A, REG_L);
     m.sub_imm(5);
-    m.ld_r_r(REG_C, REG_A);
-    m.ld_r_r(REG_A, REG_D);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_r(REG_A, REG_H);
     m.sbc_a_imm(0);
-    m.ld_r_r(REG_D, REG_A);
+    m.ld_r_r(REG_H, REG_A);
     m.jr_cond_rotulo(COND_C, "sprite0_limiar_pronto");
-    m.inc_r(REG_E);
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.inc_r(REG_A);
+    m.ldh_imm_a((TEMP3 & 0xff) as u8);
     m.jp_rotulo("sprite0_divide");
     m.rotulo("sprite0_limiar_pronto");
-    m.ld_r_r(REG_A, REG_E);
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
     m.ldh_imm_a((SPRITE0_LIMIAR & 0xff) as u8);
     m.rotulo("sprite0_limiar_cache");
     m.ldh_a_imm((SPRITE0_LIMIAR & 0xff) as u8);
-    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_r(REG_L, REG_A); // L = limiar
     // Hit se o LY real ja passou do limiar ou se as leituras
     // virtuais ja passaram da metade do limiar (o manipulador
     // comecou atrasado e nao deve esperar o proximo quadro).
     m.ldh_a_imm(0x44); // LY
-    m.cp_r(REG_E);
+    m.cp_r(REG_L);
     m.jr_cond_rotulo(COND_C, "sprite0_testar_virtual");
     m.cp_imm(144);
     m.jr_cond_rotulo(COND_C, "sprite0_hit");
     m.rotulo("sprite0_testar_virtual");
-    m.ld_r_r(REG_A, REG_E);
+    m.ld_r_r(REG_A, REG_L);
     m.srl_r(REG_A);
     m.add_a_imm(8);
-    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_r(REG_L, REG_A);
     m.ldh_a_imm((SPRITE0_LEITURAS & 0xff) as u8);
-    m.cp_r(REG_E);
-    m.jr_cond_rotulo(COND_C, "ler_ppu_estado_fim");
+    m.cp_r(REG_L);
+    m.jp_cond_rotulo(COND_C, "ler_ppu_estado_fim");
     m.rotulo("sprite0_hit");
     // Latch: fica setado ate o inicio do proximo quadro.
     m.ldh_a_imm((PPU_ESTADO & 0xff) as u8);
     m.or_imm(0x40);
     m.ldh_imm_a((PPU_ESTADO & 0xff) as u8);
-    m.ld_r_r(REG_A, REG_B);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
     m.or_imm(0x40);
-    m.ld_r_r(REG_B, REG_A);
+    m.ldh_imm_a((TEMP2 & 0xff) as u8);
     m.rotulo("ler_ppu_estado_fim");
     m.xor_r(REG_A);
     m.ldh_imm_a((PPU_ALTERNANCIA & 0xff) as u8);
-    m.ldh_a_imm((PPU_ESTADO & 0xff) as u8);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8); // estado a devolver
+    m.bit_r(7, REG_A);
+    m.ret_cond(COND_Z); // bit7 ja limpo na sombra
     m.and_imm(0x7f);
     m.ldh_imm_a((PPU_ESTADO & 0xff) as u8);
-    m.ld_r_r(REG_A, REG_B);
+    m.or_imm(0x80);
     m.ret();
     m.rotulo("ler_ppu_oam");
     m.ld_a_mem(OAM_ENDERECO);
@@ -1775,6 +2441,154 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_A, REG_B);
     m.ret_cond(COND_NZ);
     m.sub_imm(0x10);
+    m.ret();
+
+    // Enfase de cor do $2001 (etapa 13): no NTSC, cada bit de enfase
+    // atenua os canais NAO enfatizados (bit5=vermelho, bit6=verde,
+    // bit7=azul; no PAL vermelho/verde trocam, declarado em
+    // docs/apresentacao-grafica.md). Aproximacao: canal sem enfase
+    // vira 3/4 do valor; os tres bits juntos escurecem tudo, como no
+    // hardware. paleta_atenuar: E -> E - E/4, destroi A e H.
+    m.rotulo("paleta_atenuar");
+    m.ld_r_r(REG_A, REG_E);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_r_r(REG_A, REG_E);
+    m.sub_r(REG_H);
+    m.ld_r_r(REG_E, REG_A);
+    m.ret();
+    // paleta_aplicar_enfase: BC = RGB555 (B baixo, C alto) -> BC com
+    // a enfase vigente. Destroi A, DE, HL. Sem enfase, retorna ja.
+    m.rotulo("paleta_aplicar_enfase");
+    m.ld_a_mem(PALETA_ENFASE);
+    m.and_imm(0xe0);
+    m.ret_cond(COND_Z);
+    m.ld_r_r(REG_D, REG_A); // D = bits de enfase
+    m.ld_r_r(REG_A, REG_B);
+    m.and_imm(31); // R
+    m.ld_r_r(REG_E, REG_A);
+    m.bit_r(5, REG_D);
+    m.jr_cond_rotulo(COND_NZ, "enfase_r_pronto");
+    m.call_rotulo("paleta_atenuar");
+    m.rotulo("enfase_r_pronto");
+    m.push_de(); // D = enfase, E = R
+    m.ld_r_r(REG_A, REG_C);
+    m.and_imm(3);
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_r(REG_A, REG_B);
+    for _ in 0..5 { m.srl_r(REG_A); }
+    m.or_r(REG_E); // G = ((C&3)<<3) | (B>>5)
+    m.ld_r_r(REG_E, REG_A);
+    m.pop_hl(); // H = enfase, L = R
+    m.ld_r_r(REG_D, REG_H);
+    m.bit_r(6, REG_D);
+    m.jr_cond_rotulo(COND_NZ, "enfase_g_pronto");
+    m.call_rotulo("paleta_atenuar");
+    m.rotulo("enfase_g_pronto");
+    m.push_de(); // D = enfase, E = G
+    m.push_hl(); // H = enfase, L = R
+    m.ld_r_r(REG_A, REG_C);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.and_imm(31); // B (azul)
+    m.ld_r_r(REG_E, REG_A);
+    m.bit_r(7, REG_D);
+    m.jr_cond_rotulo(COND_NZ, "enfase_b_pronto");
+    m.call_rotulo("paleta_atenuar");
+    m.rotulo("enfase_b_pronto");
+    m.pop_hl(); // L = R
+    m.pop_bc(); // C = G (B = enfase, descartado)
+    m.ld_r_r(REG_A, REG_C);
+    m.and_imm(7);
+    for _ in 0..5 { m.add_a_r(REG_A); }
+    m.or_r(REG_L);
+    m.ld_r_r(REG_L, REG_A); // L = byte baixo: R | (G&7)<<5
+    m.ld_r_r(REG_A, REG_E);
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.ld_r_r(REG_E, REG_A); // E = azul<<2
+    m.ld_r_r(REG_A, REG_C);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.srl_r(REG_A);
+    m.or_r(REG_E);
+    m.ld_r_r(REG_C, REG_A); // C = byte alto: (G>>3) | azul<<2
+    m.ld_r_r(REG_B, REG_L);
+    m.ret();
+    // paleta_recalcular_sombras: refaz as 32 sombras RGB555 a partir
+    // dos indices guardados em PALETA, com cinza (indice & $30) e
+    // enfase vigentes, e suja todos os slots para a ISR reescrever
+    // BCPS/OCPS no proximo VBlank. Preserva BC, DE, HL (residentes).
+    // So roda quando os bits de cinza/enfase mudam.
+    m.rotulo("paleta_recalcular_sombras");
+    m.push_bc();
+    m.push_de();
+    m.push_hl();
+    m.ld_r_imm(REG_B, 0); // B = slot
+    m.rotulo("paleta_recalcular_laco");
+    m.push_bc();
+    m.ld_r_r(REG_A, REG_B);
+    m.add_a_imm((PALETA & 0xff) as u8);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_imm(REG_H, (PALETA >> 8) as u8);
+    m.ld_r_r(REG_A, REG_HL);
+    m.and_imm(0x3f);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_a_mem(PALETA_ENFASE);
+    m.bit_r(0, REG_A);
+    m.jr_cond_rotulo(COND_Z, "paleta_recalcular_sem_cinza");
+    m.ld_r_r(REG_A, REG_E);
+    m.and_imm(0x30); // cinza: so a linha de brilho sobrevive
+    m.ld_r_r(REG_E, REG_A);
+    m.rotulo("paleta_recalcular_sem_cinza");
+    m.ld_r_r(REG_A, REG_E);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_imm(REG_H, 0);
+    m.add_hl_hl();
+    m.ld_de_rotulo("paleta_rgb555");
+    m.add_hl_de();
+    m.ld_r_r(REG_B, REG_HL);
+    m.inc_hl();
+    m.ld_r_r(REG_C, REG_HL);
+    m.call_rotulo("paleta_aplicar_enfase");
+    m.ld_r_r(REG_D, REG_B);
+    m.ld_r_r(REG_E, REG_C);
+    m.pop_bc(); // B = slot
+    m.push_bc();
+    m.ld_r_r(REG_A, REG_B);
+    m.add_a_r(REG_A);
+    m.add_a_imm((PALETA_RGB_SOMBRA & 0xff) as u8); // $C0+62 nao cruza pagina
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_imm(REG_H, (PALETA_RGB_SOMBRA >> 8) as u8);
+    m.ld_r_r(REG_HL, REG_D);
+    m.inc_hl();
+    m.ld_r_r(REG_HL, REG_E);
+    m.pop_bc();
+    m.inc_r(REG_B);
+    m.ld_r_r(REG_A, REG_B);
+    m.cp_imm(32);
+    m.jr_cond_rotulo(COND_NZ, "paleta_recalcular_laco");
+    m.ld_r_imm(REG_A, 0xff);
+    for i in 0..4u16 {
+        m.ld_mem_a(PALETA_SUJA_MASK + i);
+    }
+    m.ld_a_mem(VIDEO_SUJO);
+    m.or_imm(0x08);
+    m.ld_mem_a(VIDEO_SUJO);
+    m.ld_r_imm(REG_A, 0x7f);
+    m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    m.ld_r_imm(REG_A, 7);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
+    m.ld_a_mem(FAIXA_PENDENTE);
+    m.or_imm(0x08);
+    m.ld_mem_a(FAIXA_PENDENTE);
+    m.pop_hl();
+    m.pop_de();
+    m.pop_bc();
     m.ret();
 
     // ler_byte_vram: HL = endereco VRAM do NES -> A. Destroi BC, DE, HL.
@@ -1928,7 +2742,10 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_Z, "ctrl_faixa_mesma");
     m.ld_r_imm(REG_A, 1);
     m.ld_mem_a(FAIXA_CONTA_SUJA);
+    m.ld_r_imm(REG_A, 0x7f); // NT/pattern novos: compara tudo
     m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    m.ld_r_imm(REG_A, 7);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
     m.rotulo("ctrl_faixa_mesma");
     m.ld_a_mem(TEMP1);
     // Ligar o NMI (bit7 0->1) durante o VBlank dispara na hora, como
@@ -1943,7 +2760,7 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_Z, "ctrl_sem_nmi_novo");
     m.ldh_a_imm((NMI_PENDENTE & 0xff) as u8);
     m.and_imm(0x3f);
-    m.cp_imm(TETO_FILA_NMI);
+    m.cp_imm(config.teto_fila_nmi);
     m.jp_cond_rotulo(COND_NC, "ctrl_sem_nmi_novo");
     m.ldh_a_imm((NMI_PENDENTE & 0xff) as u8);
     m.inc_r(REG_A);
@@ -1963,8 +2780,26 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.call_rotulo("aplicar_rolagem_imediata");
     m.jp_rotulo("video_sujo_e_volta");
     m.rotulo("escrever_ppu_mascara");
+    m.xor_r(REG_A);
+    m.ldh_imm_a((SPRITE0_CONDICAO & 0xff) as u8);
     m.ld_a_mem(TEMP1);
     m.ld_mem_a(PPU_MASCARA);
+    // Cinza (bit 0) e enfase de cor (bits 5-7) do $2001 (etapa 13):
+    // ate a etapa 12 eram ignorados. Mudou, recalcula as 32 sombras
+    // RGB555 e suja todos os slots; nao mudou, custo de uma
+    // comparacao. Fica antes do retorno antecipado de renderizacao
+    // desligada: jogo pode mudar a enfase com a tela apagada.
+    m.ld_a_mem(TEMP1);
+    m.and_imm(0xe1);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(PALETA_ENFASE);
+    m.cp_r(REG_B);
+    m.jr_cond_rotulo(COND_Z, "mascara_enfase_igual");
+    m.ld_r_r(REG_A, REG_B);
+    m.ld_mem_a(PALETA_ENFASE);
+    m.call_rotulo("paleta_recalcular_sombras");
+    m.rotulo("mascara_enfase_igual");
+    m.ld_a_mem(TEMP1); // o fluxo abaixo espera A = mascara escrita
     // Split desliga a renderizacao no meio do quadro e religa no
     // proximo: sujar o video a cada alternancia forcava copia da
     // janela inteira e amostragem da fase desligada (paleta de
@@ -2000,6 +2835,8 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(OAM_ENDERECO);
     m.ret();
     m.rotulo("escrever_ppu_oam_dados");
+    m.xor_r(REG_A);
+    m.ldh_imm_a((SPRITE0_CONDICAO & 0xff) as u8);
     m.ld_a_mem(OAM_ENDERECO);
     m.ld_r_r(REG_L, REG_A);
     m.ld_r_imm(REG_H, (OAM_NES >> 8) as u8);
@@ -2008,6 +2845,10 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(OAM_ENDERECO);
     m.inc_r(REG_A);
     m.ld_mem_a(OAM_ENDERECO);
+    // $2004 muda a sombra direto: buffer invalido, o proximo DMA
+    // copia e reconverte mesmo se a fonte nao mudou.
+    m.ld_r_imm(REG_A, 0xff);
+    m.ld_mem_a(OAM_ASSINATURA);
     m.ld_a_mem(VIDEO_SUJO);
     m.or_imm(0x11);
     m.ld_mem_a(VIDEO_SUJO);
@@ -2105,6 +2946,32 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
 
     // Deriva ROLAGEM_X/Y e ctrl bits0-1 do registrador t do loopy.
     m.rotulo("sincronizar_rolagem_loopy");
+    // Etapa 7: cache do ultimo (t, x fino) sincronizado; o
+    // manipulador reescreve a mesma rolagem todo quadro e a conta
+    // completa custava ~370 T por escrita de $2000/$2005/$2006.
+    m.ld_a_mem(PPU_T);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(ROLAGEM_T_CACHE);
+    m.cp_r(REG_B);
+    m.jr_cond_rotulo(COND_NZ, "sincronizar_calcula");
+    m.ld_a_mem(PPU_T + 1);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(ROLAGEM_T_CACHE + 1);
+    m.cp_r(REG_B);
+    m.jr_cond_rotulo(COND_NZ, "sincronizar_calcula");
+    m.ld_a_mem(PPU_X_FINO);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(ROLAGEM_T_CACHE + 2);
+    m.cp_r(REG_B);
+    m.ret_cond(COND_Z);
+    m.rotulo("sincronizar_calcula");
+    m.ld_a_mem(PPU_T);
+    m.ld_mem_a(ROLAGEM_T_CACHE);
+    m.ld_a_mem(PPU_T + 1);
+    m.ld_mem_a(ROLAGEM_T_CACHE + 1);
+    m.ld_a_mem(PPU_X_FINO);
+    m.ld_mem_a(ROLAGEM_T_CACHE + 2);
+    // ROLAGEM_X = ((t & 31) << 3) | x fino.
     m.ld_a_mem(PPU_T);
     m.and_imm(0x1f);
     m.add_a_r(REG_A);
@@ -2114,33 +2981,29 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(PPU_X_FINO);
     m.or_r(REG_B);
     m.ld_mem_a(ROLAGEM_X);
-    // coarse Y: bits5-9
+    // ROLAGEM_Y = (coarse Y << 3) | fine Y; coarse Y = t bits5-9,
+    // fine Y = t bits12-14.
     m.ld_a_mem(PPU_T);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
+    m.swap_r(REG_A);
+    m.and_imm(0x0e);
+    m.srl_r(REG_A); // t bits5-7
     m.ld_r_r(REG_B, REG_A);
     m.ld_a_mem(PPU_T + 1);
     m.and_imm(0x03);
     m.add_a_r(REG_A);
     m.add_a_r(REG_A);
     m.add_a_r(REG_A);
-    m.or_r(REG_B);
+    m.or_r(REG_B); // coarse Y
     m.add_a_r(REG_A);
     m.add_a_r(REG_A);
     m.add_a_r(REG_A);
     m.ld_r_r(REG_B, REG_A);
     m.ld_a_mem(PPU_T + 1);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.and_imm(0x07);
+    m.swap_r(REG_A);
+    m.and_imm(0x07); // fine Y
     m.or_r(REG_B);
     m.ld_mem_a(ROLAGEM_Y);
-    // ctrl bits0-1 = t bits10-11
+    // ctrl bits0-1 = t bits10-11.
     m.ld_a_mem(PPU_CTRL);
     m.and_imm(0xfc);
     m.ld_r_r(REG_B, REG_A);
@@ -2152,192 +3015,293 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(PPU_CTRL);
     m.ret();
     m.rotulo("video_sujo_e_volta");
-    m.ld_a_mem(VIDEO_SUJO);
-    m.or_imm(0x01);
-    m.ld_mem_a(VIDEO_SUJO);
+    m.ld_hl_imm(VIDEO_SUJO);
+    m.set_r(0, REG_HL);
     m.ret();
     m.rotulo("video_rolagem_suja_e_volta");
-    m.ld_a_mem(VIDEO_SUJO);
-    m.or_imm(0x02);
-    m.ld_mem_a(VIDEO_SUJO);
+    m.ld_hl_imm(VIDEO_SUJO);
+    m.set_r(1, REG_HL);
     m.ret();
 
     // Escrita de $2007 no endereco VRAM atual, com incremento.
     m.rotulo("escrever_ppu_dados");
-    m.call_rotulo("carregar_endereco_ppu");
+    // Etapa 7: preserva BC/DE (estado residente) no caminho de
+    // nametable usando A/HL e TEMP2/TEMP3; o shim vira salto de
+    // cauda. Sombra, faixa, atributo e lista de sujos inline, sem
+    // call para carregar/incrementar endereco nem para a sombra:
+    // a cadeia custava ~675 T por escrita nas transicoes.
+    m.ld_a_mem(PPU_ENDERECO);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_a_mem(PPU_ENDERECO + 1);
+    m.ld_r_r(REG_H, REG_A);
     m.ld_r_r(REG_A, REG_H);
     m.cp_imm(0x20);
     m.jp_cond_rotulo(COND_C, "escrever_dados_chr");
     m.cp_imm(0x3f);
     m.jp_cond_rotulo(COND_NC, "escrever_dados_paleta");
-    // Escrita nas linhas candidatas da faixa pede recontagem da
-    // decisao; nas linhas fonte (3-5, 9-11) tambem marca o
-    // conteudo. Checagem por faixa de endereco (offset na
-    // nametable), sem calcular a linha: $2007 e quente na partida.
-    // Linhas 3-5 = offset $60-$BF (todas fonte do HUD);
-    // linhas 9-13 = offset $120-$1BF, fonte 9-11 = $120-$17F.
-    // As marcas ficam pendentes em B (bit0 conta, bit1 conteudo) e
-    // so valem se o byte mudar: o jogo reescreve o placar inteiro
-    // a cada quadro e recontar/renderizar a faixa por escrita
-    // igual custava ~14% dos ciclos da partida.
-    m.ld_r_imm(REG_B, 0);
+    // Sombra da nametable em HL: fisica*4 + (H & 3) + $D0 no byte
+    // alto, L igual; banco WRAM de video selecionado.
+    m.ld_r_r(REG_A, REG_H);
+    match config.espelhamento {
+        Espelhamento::Horizontal => {
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.and_imm(0x01);
+        }
+        Espelhamento::Vertical => {
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.and_imm(0x01);
+        }
+        Espelhamento::QuatroTelas => {
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.and_imm(0x03);
+        }
+    }
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.ldh_imm_a((TEMP2 & 0xff) as u8);
     m.ld_r_r(REG_A, REG_H);
     m.and_imm(0x03);
-    m.jp_cond_rotulo(COND_NZ, "escrever_dados_faixa_alta");
-    m.ld_r_r(REG_A, REG_L);
-    m.cp_imm(0x60);
-    m.jp_cond_rotulo(COND_C, "escrever_dados_faixa_limpa");
-    m.cp_imm(0xc0);
-    m.jp_cond_rotulo(COND_NC, "escrever_dados_faixa_limpa");
-    m.set_r(0, REG_B);
-    m.set_r(1, REG_B);
-    m.jp_rotulo("escrever_dados_faixa_limpa");
-    m.rotulo("escrever_dados_faixa_alta");
+    m.ld_r_r(REG_H, REG_A);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
+    m.add_a_r(REG_H);
+    m.add_a_imm(0xd0);
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_r_imm(REG_A, BANCO_WRAM_VIDEO);
+    m.ldh_imm_a(0x70);
+    m.ld_a_mem(TEMP1);
+    m.cp_r(REG_HL);
+    m.jp_cond_rotulo(COND_Z, "escrever_dados_mesmo_byte");
+    // Byte mudou: so agora classifica faixa/atributo (etapa 11).
+    // O jogo reescreve o placar inteiro a cada quadro; classificar
+    // escrita igual era custo sem efeito, porque as marcas do
+    // TEMP3 so eram aplicadas neste caminho e o bit de atributo
+    // do VIDEO_SUJO so precisa nascer quando o atributo muda.
+    // HL (sombra) fica na pilha; o endereco original ainda esta
+    // em PPU_ENDERECO, que so incrementa no fim da escrita.
+    m.push_hl();
+    m.ld_a_mem(PPU_ENDERECO);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_a_mem(PPU_ENDERECO + 1);
+    m.ld_r_r(REG_H, REG_A);
+    // Marcas da faixa em TEMP3 (etapa 11): bit7 = recontar a
+    // decisao, bits0-5 = mascara de linhas de FAIXA_CONTEUDO_SUJO
+    // (3-5 nos bits0-2, 9-11 nos bits3-5), bit6 = atributo. So
+    // valem se o byte mudar: o jogo reescreve o placar inteiro a
+    // cada quadro e recontar/renderizar por escrita igual custava
+    // ~14% dos ciclos da partida. Linhas 3-5 = offset $60-$BF
+    // (fonte do HUD); linhas 9-13 = offset $120-$1BF, fonte
+    // 9-11 = $120-$17F (12-13 so recontam, sem linha na faixa).
+    // A faixa de offset vale para qualquer nametable, como antes:
+    // escrita na NT vizinha marca a linha a toa, nunca a menos.
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo
+        && !(config.hud_linha == 3 && config.logo_linha == 9)
+    {
+        // Classificacao generica pelas linhas resolvidas no PC:
+        // B = linha da nametable (0-29) do endereco de escrita.
+        m.ld_a_mem(PPU_ENDERECO + 1);
+        m.and_imm(0x03);
+        for _ in 0..3 {
+            m.add_a_r(REG_A);
+        }
+        m.ld_r_r(REG_B, REG_A);
+        m.ld_a_mem(PPU_ENDERECO);
+        for _ in 0..5 {
+            m.srl_r(REG_A);
+        }
+        m.or_r(REG_B);
+        m.ld_r_r(REG_B, REG_A);
+        m.xor_r(REG_A);
+        m.ldh_imm_a((TEMP3 & 0xff) as u8);
+        for (linha, marca) in [
+            (config.hud_linha, 0x81u8),
+            (config.hud_linha + 1, 0x82),
+            (config.hud_linha + 2, 0x84),
+            (config.logo_linha, 0x88),
+            (config.logo_linha + 1, 0x90),
+            (config.logo_linha + 2, 0xa0),
+            (config.logo_linha + 3, 0x80),
+            (config.logo_linha + 4, 0x80),
+        ] {
+            m.ld_r_r(REG_A, REG_B);
+            m.cp_imm(linha);
+            m.jr_cond_rotulo(COND_NZ, &format!("escrever_dados_refluxo_nao_{linha}"));
+            m.ld_r_imm(REG_A, marca);
+            m.ldh_imm_a((TEMP3 & 0xff) as u8);
+            m.jr_rotulo("escrever_dados_faixa_limpa");
+            m.rotulo(&format!("escrever_dados_refluxo_nao_{linha}"));
+        }
+        m.jr_rotulo("escrever_dados_faixa_limpa");
+    } else {
+    m.xor_r(REG_A);
+    m.ldh_imm_a((TEMP3 & 0xff) as u8);
+    m.ld_r_r(REG_A, REG_H);
+    m.and_imm(0x03);
+    m.jr_cond_rotulo(COND_Z, "escrever_dados_faixa_baixa");
     m.cp_imm(1);
-    m.jp_cond_rotulo(COND_NZ, "escrever_dados_faixa_limpa");
+    m.jr_cond_rotulo(COND_NZ, "escrever_dados_faixa_limpa");
     m.ld_r_r(REG_A, REG_L);
     m.cp_imm(0x20);
-    m.jp_cond_rotulo(COND_C, "escrever_dados_faixa_limpa");
+    m.jr_cond_rotulo(COND_C, "escrever_dados_faixa_limpa");
     m.cp_imm(0xc0);
-    m.jp_cond_rotulo(COND_NC, "escrever_dados_faixa_limpa");
-    m.set_r(0, REG_B);
-    m.ld_r_r(REG_A, REG_L);
+    m.jr_cond_rotulo(COND_NC, "escrever_dados_faixa_limpa");
     m.cp_imm(0x80);
-    m.jp_cond_rotulo(COND_NC, "escrever_dados_faixa_limpa");
-    m.set_r(1, REG_B);
+    m.jr_cond_rotulo(COND_NC, "escrever_dados_faixa_conta");
+    m.cp_imm(0x60);
+    m.jr_cond_rotulo(COND_NC, "escrever_dados_faixa_linha11");
+    m.cp_imm(0x40);
+    m.jr_cond_rotulo(COND_NC, "escrever_dados_faixa_linha10");
+    m.ld_r_imm(REG_A, 0x88); // conta + linha 9
+    m.jr_rotulo("escrever_dados_faixa_grava");
+    m.rotulo("escrever_dados_faixa_linha10");
+    m.ld_r_imm(REG_A, 0x90); // conta + linha 10
+    m.jr_rotulo("escrever_dados_faixa_grava");
+    m.rotulo("escrever_dados_faixa_linha11");
+    m.ld_r_imm(REG_A, 0xa0); // conta + linha 11
+    m.jr_rotulo("escrever_dados_faixa_grava");
+    m.rotulo("escrever_dados_faixa_conta");
+    m.ld_r_imm(REG_A, 0x80); // linhas 12-13: so reconta
+    m.jr_rotulo("escrever_dados_faixa_grava");
+    m.rotulo("escrever_dados_faixa_baixa");
+    m.ld_r_r(REG_A, REG_L);
+    m.cp_imm(0x60);
+    m.jr_cond_rotulo(COND_C, "escrever_dados_faixa_limpa");
+    m.cp_imm(0xc0);
+    m.jr_cond_rotulo(COND_NC, "escrever_dados_faixa_limpa");
+    m.cp_imm(0xa0);
+    m.jr_cond_rotulo(COND_NC, "escrever_dados_faixa_linha5");
+    m.cp_imm(0x80);
+    m.jr_cond_rotulo(COND_NC, "escrever_dados_faixa_linha4");
+    m.ld_r_imm(REG_A, 0x81); // conta + linha 3
+    m.jr_rotulo("escrever_dados_faixa_grava");
+    m.rotulo("escrever_dados_faixa_linha4");
+    m.ld_r_imm(REG_A, 0x82); // conta + linha 4
+    m.jr_rotulo("escrever_dados_faixa_grava");
+    m.rotulo("escrever_dados_faixa_linha5");
+    m.ld_r_imm(REG_A, 0x84); // conta + linha 5
+    m.rotulo("escrever_dados_faixa_grava");
+    m.ldh_imm_a((TEMP3 & 0xff) as u8);
+    }
     m.rotulo("escrever_dados_faixa_limpa");
-    // Area de atributos ($x3C0-$x3FF): marca para recopiar atributos;
-    // sem isso, aplicar_video reusa os atributos ja no mapa (cache).
+    // Area de atributos ($x3C0-$x3FF): marca para recopiar
+    // atributos e invalida o conteudo da faixa.
     m.ld_r_r(REG_A, REG_L);
     m.cp_imm(0xc0);
-    m.jp_cond_rotulo(COND_C, "escrever_dados_sem_atributo");
+    m.jr_cond_rotulo(COND_C, "escrever_dados_classificado");
     m.ld_r_r(REG_A, REG_H);
     m.and_imm(0x03);
-    m.cp_imm(0x03);
-    m.jp_cond_rotulo(COND_NZ, "escrever_dados_sem_atributo");
+    m.cp_imm(3);
+    m.jr_cond_rotulo(COND_NZ, "escrever_dados_classificado");
     m.ld_a_mem(VIDEO_SUJO);
     m.or_imm(0x04);
     m.ld_mem_a(VIDEO_SUJO);
-    m.set_r(1, REG_B);
-    m.rotulo("escrever_dados_sem_atributo");
-    m.call_rotulo("endereco_sombra_nametable");
-    m.ld_a_de();
-    m.ld_r_r(REG_C, REG_A);
-    m.ld_a_mem(TEMP1);
-    m.cp_r(REG_C);
-    m.jp_cond_rotulo(COND_Z, "escrever_dados_mesmo_byte");
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.or_imm(0x40); // atributo: todas as linhas do sabor
+    m.ldh_imm_a((TEMP3 & 0xff) as u8);
+    m.rotulo("escrever_dados_classificado");
+    m.pop_hl();
     // Byte mudou: registra o tile na lista da janela incremental
     // (vx, vy virtuais). Area de atributos nao entra (a copia de
-    // atributos continua completa quando o bit2 suja). HL =
-    // endereco VRAM, DE = sombra, B = marcas da faixa: preserva
-    // os tres (TEMP2/TEMP3 sao rascunho livre aqui).
+    // atributos continua completa quando o bit2 suja).
     m.ld_a_mem(JANELA_SUJOS);
     m.cp_imm(48);
-    m.jp_cond_rotulo(COND_NC, "escrever_dados_sujo_estouro");
+    m.jr_cond_rotulo(COND_NC, "escrever_dados_sujo_estouro");
+    m.ldh_imm_a((TEMP2 & 0xff) as u8); // quantidade atual
     m.ld_r_r(REG_A, REG_L);
     m.cp_imm(0xc0);
-    m.jp_cond_rotulo(COND_C, "escrever_dados_sujo_grava");
+    m.jr_cond_rotulo(COND_C, "escrever_dados_sujo_grava");
     m.ld_r_r(REG_A, REG_H);
     m.and_imm(0x03);
-    m.cp_imm(0x03);
-    m.jp_cond_rotulo(COND_Z, "escrever_dados_sujo_pronto"); // atributo
+    m.cp_imm(3);
+    m.jr_cond_rotulo(COND_Z, "escrever_dados_sujo_pronto"); // atributo
     m.rotulo("escrever_dados_sujo_grava");
-    m.push_de();
-    m.push_hl();
-    m.ld_a_mem(JANELA_SUJOS);
+    m.push_hl(); // sombra
+    // HL = lista + 2*quantidade (lista nao cruza pagina).
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
     m.add_a_r(REG_A);
-    m.ld_r_r(REG_E, REG_A);
-    m.ld_r_imm(REG_D, 0);
-    m.ld_hl_imm(JANELA_LISTA_SUJOS);
-    m.add_hl_de();
-    m.pop_de(); // DE = endereco VRAM (era HL)
-    // vx: coluna + (fisica&1)*32 nos espelhamentos com largura 64
-    m.ld_r_r(REG_A, REG_E);
+    m.add_a_imm((JANELA_LISTA_SUJOS & 0xff) as u8);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_imm(REG_H, (JANELA_LISTA_SUJOS >> 8) as u8);
+    // vx: coluna + (fisica&1)*32 nos espelhamentos com largura 64.
+    m.ld_a_mem(PPU_ENDERECO);
     m.and_imm(0x1f);
-    m.ld_mem_a(TEMP2);
     match config.espelhamento {
         Espelhamento::Horizontal => {}
         Espelhamento::Vertical | Espelhamento::QuatroTelas => {
-            m.ld_r_r(REG_A, REG_D);
-            m.srl_r(REG_A);
-            m.srl_r(REG_A);
-            m.and_imm(0x01);
-            m.jp_cond_rotulo(COND_Z, "escrever_dados_sujo_vx");
-            m.ld_a_mem(TEMP2);
+            m.ldh_imm_a((TEMP2 & 0xff) as u8);
+            m.ld_a_mem(PPU_ENDERECO + 1);
+            m.bit_r(2, REG_A);
+            m.jr_cond_rotulo(COND_Z, "escrever_dados_sujo_vx");
+            m.ldh_a_imm((TEMP2 & 0xff) as u8);
             m.add_a_imm(32);
-            m.ld_mem_a(TEMP2);
+            m.ldh_imm_a((TEMP2 & 0xff) as u8);
             m.rotulo("escrever_dados_sujo_vx");
+            m.ldh_a_imm((TEMP2 & 0xff) as u8);
         }
     }
-    m.ld_a_mem(TEMP2);
     m.ld_hl_mais_a();
-    // vy: linha + fisica*30 nos espelhamentos com altura 60
-    m.ld_r_r(REG_A, REG_D);
+    // vy: linha + fisica*30 nos espelhamentos com altura 60.
+    m.ld_a_mem(PPU_ENDERECO + 1);
     m.and_imm(0x03);
     m.add_a_r(REG_A);
     m.add_a_r(REG_A);
     m.add_a_r(REG_A);
-    m.ld_mem_a(TEMP2);
-    m.ld_r_r(REG_A, REG_E);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.srl_r(REG_A);
-    m.ld_r_r(REG_E, REG_A);
-    m.ld_a_mem(TEMP2);
-    m.or_r(REG_E);
-    m.ld_mem_a(TEMP2); // TEMP2 = linha 0-29
+    m.ldh_imm_a((TEMP2 & 0xff) as u8);
+    m.ld_a_mem(PPU_ENDERECO);
+    for _ in 0..5 {
+        m.srl_r(REG_A);
+    }
+    m.push_hl();
+    m.ld_r_r(REG_H, REG_A);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
+    m.or_r(REG_H);
+    m.pop_hl();
+    m.ldh_imm_a((TEMP2 & 0xff) as u8); // linha 0-29
     match config.espelhamento {
         Espelhamento::Vertical => {}
-        Espelhamento::Horizontal => {
-            m.ld_r_r(REG_A, REG_D);
-            m.srl_r(REG_A);
-            m.srl_r(REG_A);
-            m.srl_r(REG_A);
-            m.and_imm(0x01);
-            m.jp_cond_rotulo(COND_Z, "escrever_dados_sujo_vy");
-            m.ld_a_mem(TEMP2);
+        Espelhamento::Horizontal | Espelhamento::QuatroTelas => {
+            m.ld_a_mem(PPU_ENDERECO + 1);
+            m.bit_r(3, REG_A);
+            m.jr_cond_rotulo(COND_Z, "escrever_dados_sujo_vy");
+            m.ldh_a_imm((TEMP2 & 0xff) as u8);
             m.add_a_imm(30);
-            m.ld_mem_a(TEMP2);
-            m.rotulo("escrever_dados_sujo_vy");
-        }
-        Espelhamento::QuatroTelas => {
-            m.ld_r_r(REG_A, REG_D);
-            m.srl_r(REG_A);
-            m.srl_r(REG_A);
-            m.srl_r(REG_A);
-            m.and_imm(0x01);
-            m.jp_cond_rotulo(COND_Z, "escrever_dados_sujo_vy");
-            m.ld_a_mem(TEMP2);
-            m.add_a_imm(30);
-            m.ld_mem_a(TEMP2);
+            m.ldh_imm_a((TEMP2 & 0xff) as u8);
             m.rotulo("escrever_dados_sujo_vy");
         }
     }
-    m.ld_a_mem(TEMP2);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
     m.ld_r_r(REG_HL, REG_A);
     m.ld_a_mem(JANELA_SUJOS);
     m.inc_r(REG_A);
     m.ld_mem_a(JANELA_SUJOS);
-    m.pop_de(); // DE = sombra de volta
-    m.jp_rotulo("escrever_dados_sujo_pronto");
+    m.pop_hl(); // sombra de volta
+    m.jr_rotulo("escrever_dados_sujo_pronto");
     m.rotulo("escrever_dados_sujo_estouro");
     m.ld_r_imm(REG_A, 1);
     m.ld_mem_a(JANELA_SUJOS_ESTOURO);
     m.rotulo("escrever_dados_sujo_pronto");
-    m.bit_r(0, REG_B);
-    m.jp_cond_rotulo(COND_Z, "escrever_dados_sem_conta");
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.bit_r(7, REG_A);
+    m.jr_cond_rotulo(COND_Z, "escrever_dados_sem_conta");
     m.ld_r_imm(REG_A, 1);
     m.ld_mem_a(FAIXA_CONTA_SUJA);
     m.rotulo("escrever_dados_sem_conta");
-    m.bit_r(1, REG_B);
-    m.jp_cond_rotulo(COND_Z, "escrever_dados_mesmo_byte");
-    m.ld_r_imm(REG_A, 1);
-    m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    // Mascara de linhas (bits0-6 do TEMP3) entra no conteudo
+    // sujo sem tocar BC/DE residentes nem HL (sombra).
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.and_imm(0x7f);
+    m.jr_cond_rotulo(COND_Z, "escrever_dados_mesmo_byte");
+    m.push_hl();
+    m.ld_hl_imm(FAIXA_CONTEUDO_SUJO);
+    m.or_r(REG_HL);
+    m.ld_r_r(REG_HL, REG_A);
+    m.pop_hl();
     m.rotulo("escrever_dados_mesmo_byte");
     m.ld_a_mem(TEMP1);
-    m.ld_de_a();
+    m.ld_r_r(REG_HL, REG_A);
     m.ld_r_imm(REG_A, 1);
     m.ldh_imm_a(0x70);
     m.jp_rotulo("escrever_dados_fim");
@@ -2345,14 +3309,21 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     if config.tem_chr {
         // CHR ROM: escrita na pattern table e ignorada no hardware.
         m.jp_rotulo("escrever_dados_fim");
+    } else {
+        m.push_bc();
+        m.push_de();
+        m.call_rotulo("destino_chr_vram");
+        m.ld_a_mem(TEMP1);
+        m.ld_de_a();
+        m.xor_r(REG_A);
+        m.ldh_imm_a(0x4f);
+        m.pop_de();
+        m.pop_bc();
+        m.jp_rotulo("escrever_dados_fim");
     }
-    m.call_rotulo("destino_chr_vram");
-    m.ld_a_mem(TEMP1);
-    m.ld_de_a();
-    m.xor_r(REG_A);
-    m.ldh_imm_a(0x4f);
-    m.jp_rotulo("escrever_dados_fim");
     m.rotulo("escrever_dados_paleta");
+    m.push_bc();
+    m.push_de();
     m.call_rotulo("indice_paleta");
     // PALETA = $C820: o byte baixo entra na soma, senao o indice
     // cai em $C800+indice, em cima do estado da CPU (ESTADO_S!).
@@ -2362,7 +3333,7 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_imm(REG_H, (PALETA >> 8) as u8);
     m.ld_a_mem(TEMP1);
     m.cp_r(REG_HL);
-    m.jp_cond_rotulo(COND_Z, "escrever_dados_fim"); // mesma cor: nada suja
+    m.jp_cond_rotulo(COND_Z, "escrever_dados_paleta_fim"); // mesma cor: nada suja
     m.ld_r_r(REG_HL, REG_A);
     // Slot sujo na mascara (a ISR so escreve cores mudadas) e
     // faixa invalidada: a paleta do respiro opaco e os atributos
@@ -2370,8 +3341,10 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(VIDEO_SUJO);
     m.or_imm(0x08);
     m.ld_mem_a(VIDEO_SUJO);
-    m.ld_r_imm(REG_A, 1);
+    m.ld_r_imm(REG_A, 0x7f); // paleta nova: compara tudo
     m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    m.ld_r_imm(REG_A, 7); // cor1/backdrop podem ter trocado de lado
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
     m.ld_a_mem(FAIXA_PENDENTE);
     m.or_imm(0x08);
     m.ld_mem_a(FAIXA_PENDENTE);
@@ -2414,9 +3387,20 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_A, REG_HL);
     m.or_r(REG_B);
     m.ld_r_r(REG_HL, REG_A);
-    // Sombra RGB555 pre-computada (a ISR so copia 2 bytes).
+    // Sombra RGB555 pre-computada (a ISR so copia 2 bytes). Cinza do
+    // $2001 mascara o indice para a linha de brilho ($x0/$x8... vira
+    // $00/$10/$20/$30) e a enfase atenua a cor ja convertida.
     m.ld_a_mem(TEMP1);
     m.and_imm(0x3f);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_a_mem(PALETA_ENFASE);
+    m.bit_r(0, REG_A);
+    m.jr_cond_rotulo(COND_Z, "paleta_escrita_sem_cinza");
+    m.ld_r_r(REG_A, REG_E);
+    m.and_imm(0x30);
+    m.ld_r_r(REG_E, REG_A);
+    m.rotulo("paleta_escrita_sem_cinza");
+    m.ld_r_r(REG_A, REG_E);
     m.ld_r_r(REG_L, REG_A);
     m.ld_r_imm(REG_H, 0);
     m.add_hl_hl();
@@ -2427,6 +3411,7 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.inc_hl();
     m.ld_r_r(REG_A, REG_HL);
     m.ld_r_r(REG_C, REG_A);
+    m.call_rotulo("paleta_aplicar_enfase");
     m.ld_a_mem(TEMP2);
     m.add_a_r(REG_A);
     m.ld_r_r(REG_E, REG_A);
@@ -2437,11 +3422,361 @@ fn montar_ppu(m: &mut Montador, config: ConfigRuntime) {
     m.ld_hl_mais_a();
     m.ld_r_r(REG_A, REG_C);
     m.ld_r_r(REG_HL, REG_A);
+    m.rotulo("escrever_dados_paleta_fim");
+    m.pop_de();
+    m.pop_bc();
     m.rotulo("escrever_dados_fim");
+    // Etapa 11: bit sujo e incremento do endereco na memoria,
+    // sem carregar/gravar o par inteiro a cada escrita.
+    m.ld_hl_imm(VIDEO_SUJO);
+    m.set_r(0, REG_HL);
+    m.ld_a_mem(PPU_CTRL);
+    m.bit_r(2, REG_A);
+    m.jr_cond_rotulo(COND_NZ, "escrever_dados_inc32");
+    m.ld_hl_imm(PPU_ENDERECO);
+    m.inc_r(REG_HL);
+    m.ret_cond(COND_NZ);
+    m.inc_hl();
+    m.ld_r_r(REG_A, REG_HL);
+    m.inc_r(REG_A);
+    m.and_imm(0x3f);
+    m.ld_r_r(REG_HL, REG_A);
+    m.ret();
+    m.rotulo("escrever_dados_inc32");
+    m.ld_hl_imm(PPU_ENDERECO);
+    m.ld_r_r(REG_A, REG_HL);
+    m.add_a_imm(32);
+    m.ld_hl_mais_a();
+    m.ret_cond(COND_NC);
+    m.ld_r_r(REG_A, REG_HL);
+    m.inc_r(REG_A);
+    m.and_imm(0x3f);
+    m.ld_r_r(REG_HL, REG_A);
+    m.ret();
+}
+
+fn montar_lote_vram(m: &mut Montador, config: ConfigRuntime) {
+    // Lote de VRAM (etapa 10, equivalencia nativa): os lacos de
+    // upload do jogo (STA $2007 repetido com contador) viram uma
+    // rotina em bloco. Cada escrita individual custava ~675 T de
+    // shim mais o laco rebaixado; nas transicoes isso era milhoes
+    // de T num quadro so. O lote escreve direto na sombra da
+    // nametable, em pedacos de ate 256 bytes sem cruzar pagina, e
+    // marca os sujos de forma grossa (janela inteira, atributos,
+    // faixa): a apresentacao recopia mais, a imagem final e a
+    // mesma. Fora da nametable ou com incremento de 32, cai no
+    // caminho individual (escrever_ppu_dados), byte a byte.
+    //
+    // preencher_vram: A = quantidade (0 = 256), TEMP1 = byte.
+    // copiar_vram_ram: A = quantidade (0 = 256), DE = fonte na
+    // RAM do GBC; devolve A = ultimo byte copiado (o A final do
+    // laco original). As duas preservam BC/DE residentes.
+    m.rotulo("preencher_vram");
+    m.ld_mem_a(LOTE_RESTANTE);
+    m.xor_r(REG_A);
+    m.ld_mem_a(LOTE_MODO);
+    m.jp_rotulo("lote_vram");
+    m.rotulo("copiar_vram_ram");
+    m.ld_mem_a(LOTE_RESTANTE);
+    m.ld_r_imm(REG_A, 1);
+    m.ld_mem_a(LOTE_MODO);
+    m.rotulo("lote_vram");
+    m.push_bc();
+    m.push_de(); // DE = fonte (copia) preservado na saida
+    // Upload pequeno (< 64 bytes) nao compensa o bloco: as marcas
+    // grossas forcariam recopiar janela e faixa inteiras na
+    // apresentacao, mais caro que o shim byte a byte com a lista
+    // incremental de sujos e o salto de byte igual. Bit1 do modo
+    // forca o caminho individual ate o fim deste lote.
+    m.ld_a_mem(LOTE_RESTANTE);
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_Z, "lote_pedaco"); // 256: bloco
+    m.cp_imm(64);
+    m.jr_cond_rotulo(COND_NC, "lote_pedaco");
+    m.ld_a_mem(LOTE_MODO);
+    m.or_imm(0x02);
+    m.ld_mem_a(LOTE_MODO);
+    m.rotulo("lote_pedaco");
+    m.ld_a_mem(LOTE_MODO);
+    m.bit_r(1, REG_A);
+    m.jp_cond_rotulo(COND_NZ, "lote_individual");
+    // Elegivel para bloco? Incremento 1 e endereco na nametable.
+    m.ld_a_mem(PPU_CTRL);
+    m.bit_r(2, REG_A);
+    m.jp_cond_rotulo(COND_NZ, "lote_individual");
+    m.ld_a_mem(PPU_ENDERECO + 1);
+    m.cp_imm(0x20);
+    m.jp_cond_rotulo(COND_C, "lote_individual");
+    m.cp_imm(0x3f);
+    m.jp_cond_rotulo(COND_NC, "lote_individual");
+    // Marcas finas por intervalo depois do pedaco calculado
+    // (etapa 11): atributo/faixa so sujam se o pedaco toca a area.
+    // B = pedaco = min(restante, 256 - L do endereco).
+    m.ld_a_mem(PPU_ENDERECO);
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_Z, "lote_limite_256");
+    m.ld_r_r(REG_B, REG_A);
+    m.xor_r(REG_A);
+    m.sub_r(REG_B);
+    m.ld_r_r(REG_B, REG_A); // B = 256 - L (1..255)
+    m.jr_rotulo("lote_limite_pronto");
+    m.rotulo("lote_limite_256");
+    m.ld_r_imm(REG_B, 0); // 256
+    m.rotulo("lote_limite_pronto");
+    // Limite 256 (B=0) com restante menor que 256: o pedaco e o
+    // restante. Sem isto, restante - 0 nunca zera e o lote repete
+    // copias de 256 bytes para sempre (travamento da partida).
+    m.ld_r_r(REG_A, REG_B);
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_NZ, "lote_limite_normal");
+    m.ld_a_mem(LOTE_RESTANTE);
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_Z, "lote_pedaco_pronto"); // 256 de 256
+    m.ld_r_r(REG_B, REG_A);
+    m.jr_rotulo("lote_pedaco_pronto");
+    m.rotulo("lote_limite_normal");
+    m.ld_a_mem(LOTE_RESTANTE);
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_Z, "lote_pedaco_pronto"); // restante 256
+    m.cp_r(REG_B);
+    m.jr_cond_rotulo(COND_NC, "lote_pedaco_pronto");
+    m.ld_r_r(REG_B, REG_A); // pedaco = restante
+    m.rotulo("lote_pedaco_pronto");
+    m.ld_r_r(REG_A, REG_B);
+    m.ld_mem_a(VIDEO_TEMP2); // pedaco, para avancar o endereco
+    // Marcas finas do pedaco [endereco, endereco+pedaco), dentro
+    // da pagina: bit0 sempre; bit2 so tocando atributos
+    // ($x3C0-$x3FF); faixa so tocando as linhas fonte 3-5
+    // ($2060-$20BF) ou 9-13 ($2120-$21BF). A janela continua
+    // estourando a lista incremental (sem lista, sem copia fina).
     m.ld_a_mem(VIDEO_SUJO);
     m.or_imm(0x01);
     m.ld_mem_a(VIDEO_SUJO);
-    m.jp_rotulo("incrementar_endereco_ppu");
+    m.ld_r_imm(REG_A, 1);
+    m.ld_mem_a(JANELA_SUJOS_ESTOURO);
+    m.ld_a_mem(PPU_ENDERECO + 1);
+    m.and_imm(0x03);
+    m.cp_imm(3);
+    m.jr_cond_rotulo(COND_NZ, "lote_marca_faixa");
+    m.ld_a_mem(PPU_ENDERECO);
+    m.add_a_r(REG_B);
+    m.jr_cond_rotulo(COND_C, "lote_marca_atributo");
+    m.cp_imm(0xc1);
+    m.jr_cond_rotulo(COND_C, "lote_marca_faixa");
+    m.rotulo("lote_marca_atributo");
+    m.ld_a_mem(VIDEO_SUJO);
+    m.or_imm(0x04);
+    m.ld_mem_a(VIDEO_SUJO);
+    // Atributo fonte da faixa pode ter mudado: bit6 da mascara
+    // (todas as linhas do sabor) e opaco forcado (etapa 11).
+    m.ld_a_mem(FAIXA_CONTEUDO_SUJO);
+    m.or_imm(0x40);
+    m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    m.ld_r_imm(REG_A, 7);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
+    m.jr_rotulo("lote_marcas_prontas");
+    m.rotulo("lote_marca_faixa");
+    m.ld_a_mem(PPU_ENDERECO + 1);
+    m.and_imm(0x03);
+    m.cp_imm(2);
+    m.jr_cond_rotulo(COND_NC, "lote_marcas_prontas");
+    // Limiar do inicio da faixa nesta pagina: $60 (linhas 3-5) ou
+    // $20 (linhas 9-13); TEMP2 da HRAM guarda o limiar.
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_Z, "lote_faixa_limiar60");
+    m.ld_r_imm(REG_A, 0x20);
+    m.jr_rotulo("lote_faixa_limiar_pronto");
+    m.rotulo("lote_faixa_limiar60");
+    m.ld_r_imm(REG_A, 0x60);
+    m.rotulo("lote_faixa_limiar_pronto");
+    m.ldh_imm_a((TEMP2 & 0xff) as u8);
+    m.ld_a_mem(PPU_ENDERECO);
+    m.cp_imm(0xc0);
+    m.jr_cond_rotulo(COND_NC, "lote_marcas_prontas");
+    m.add_a_r(REG_B);
+    m.jr_cond_rotulo(COND_C, "lote_marca_faixa_sim");
+    m.ld_r_r(REG_L, REG_A);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
+    m.cp_r(REG_L);
+    m.jr_cond_rotulo(COND_NC, "lote_marcas_prontas");
+    m.rotulo("lote_marca_faixa_sim");
+    m.ld_r_imm(REG_A, 1);
+    m.ld_mem_a(FAIXA_CONTA_SUJA);
+    m.ld_r_imm(REG_A, 0x7f); // lote nas linhas fonte: compara tudo
+    m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    m.ld_r_imm(REG_A, 7);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
+    m.rotulo("lote_marcas_prontas");
+    m.ld_a_mem(LOTE_RESTANTE);
+    m.sub_r(REG_B);
+    m.ld_mem_a(LOTE_RESTANTE);
+    // HL = sombra do endereco atual (mesma conta do
+    // escrever_ppu_dados): fisica*4 + (H & 3) + $D0, L igual.
+    m.ld_a_mem(PPU_ENDERECO + 1);
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_a_mem(PPU_ENDERECO);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_r_r(REG_A, REG_H);
+    match config.espelhamento {
+        Espelhamento::Horizontal => {
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.and_imm(0x01);
+        }
+        Espelhamento::Vertical => {
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.and_imm(0x01);
+        }
+        Espelhamento::QuatroTelas => {
+            m.srl_r(REG_A);
+            m.srl_r(REG_A);
+            m.and_imm(0x03);
+        }
+    }
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.ldh_imm_a((TEMP2 & 0xff) as u8);
+    m.ld_r_r(REG_A, REG_H);
+    m.and_imm(0x03);
+    m.ld_r_r(REG_H, REG_A);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
+    m.add_a_r(REG_H);
+    m.add_a_imm(0xd0);
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_r_imm(REG_A, BANCO_WRAM_VIDEO);
+    m.ldh_imm_a(0x70);
+    m.ld_a_mem(LOTE_MODO);
+    m.and_imm(0x01);
+    m.jr_cond_rotulo(COND_NZ, "lote_copia_pedaco");
+    m.ld_a_mem(TEMP1);
+    m.rotulo("lote_preenche");
+    m.ld_hl_mais_a();
+    m.dec_r(REG_B);
+    m.jr_cond_rotulo(COND_NZ, "lote_preenche");
+    m.jr_rotulo("lote_pedaco_fim");
+    m.rotulo("lote_copia_pedaco");
+    m.ld_a_de();
+    m.inc_de();
+    m.ld_hl_mais_a();
+    m.dec_r(REG_B);
+    m.jr_cond_rotulo(COND_NZ, "lote_copia_pedaco");
+    m.ld_mem_a(TEMP1); // ultimo byte copiado
+    m.rotulo("lote_pedaco_fim");
+    m.ld_r_imm(REG_A, 1);
+    m.ldh_imm_a(0x70);
+    // Avanca o endereco VRAM pelo pedaco (14 bits, como o fim do
+    // escrever_ppu_dados).
+    m.ld_a_mem(PPU_ENDERECO);
+    m.ld_r_r(REG_L, REG_A);
+    m.ld_a_mem(PPU_ENDERECO + 1);
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_a_mem(VIDEO_TEMP2);
+    m.or_r(REG_A);
+    m.jr_cond_rotulo(COND_NZ, "lote_avanca_soma");
+    m.inc_r(REG_H); // pedaco de 256: pagina seguinte, L continua 0
+    m.jr_rotulo("lote_avanca_ok");
+    m.rotulo("lote_avanca_soma");
+    m.add_a_r(REG_L);
+    m.ld_r_r(REG_L, REG_A);
+    m.jr_cond_rotulo(COND_NC, "lote_avanca_ok");
+    m.inc_r(REG_H);
+    m.rotulo("lote_avanca_ok");
+    m.ld_r_r(REG_A, REG_H);
+    m.and_imm(0x3f);
+    m.ld_mem_a(PPU_ENDERECO + 1);
+    m.ld_r_r(REG_A, REG_L);
+    m.ld_mem_a(PPU_ENDERECO);
+    m.ld_a_mem(LOTE_RESTANTE);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_NZ, "lote_pedaco");
+    m.jp_rotulo("lote_fim");
+    // Caminho individual: byte a byte pelo shim de sempre.
+    m.rotulo("lote_individual");
+    m.ld_a_mem(LOTE_MODO);
+    m.and_imm(0x01);
+    m.jr_cond_rotulo(COND_Z, "lote_individual_escreve");
+    m.ld_a_de();
+    m.inc_de();
+    m.ld_mem_a(TEMP1);
+    m.rotulo("lote_individual_escreve");
+    m.call_rotulo("escrever_ppu_dados");
+    m.ld_a_mem(LOTE_RESTANTE);
+    m.dec_r(REG_A);
+    m.ld_mem_a(LOTE_RESTANTE);
+    m.jp_cond_rotulo(COND_NZ, "lote_pedaco");
+    m.rotulo("lote_fim");
+    m.pop_de();
+    m.pop_bc();
+    m.ld_a_mem(TEMP1);
+    m.ret();
+}
+
+fn montar_lote_ram(m: &mut Montador) {
+    // Lote de RAM (etapa 10): lacos de copia/preenchimento na RAM
+    // do NES viram rotina em bloco, com espelho de 2 KiB respeitado
+    // byte a byte no cruzamento (custa pouco e nao erra).
+    // copiar_ram: DE = fonte GBC, HL = destino GBC, B = quantidade
+    // (0 = 256); devolve A = ultimo byte; preserva BC.
+    m.rotulo("copiar_ram");
+    m.push_bc();
+    m.rotulo("copiar_ram_laco");
+    m.ld_a_de();
+    m.inc_de();
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_r_r(REG_A, REG_D);
+    m.cp_imm(0xc8);
+    m.jr_cond_rotulo(COND_NZ, "copiar_ram_fonte_ok");
+    m.ld_r_imm(REG_D, 0xc0);
+    m.rotulo("copiar_ram_fonte_ok");
+    m.ld_r_r(REG_A, REG_C);
+    m.ld_hl_mais_a();
+    m.ld_r_r(REG_A, REG_H);
+    m.cp_imm(0xc8);
+    m.jr_cond_rotulo(COND_NZ, "copiar_ram_destino_ok");
+    m.ld_r_imm(REG_H, 0xc0);
+    m.rotulo("copiar_ram_destino_ok");
+    m.ld_r_r(REG_A, REG_C);
+    m.dec_r(REG_B);
+    m.jr_cond_rotulo(COND_NZ, "copiar_ram_laco");
+    m.pop_bc();
+    m.ret();
+    // preencher_ram: HL = destino NES, B = quantidade (0 = 256),
+    // TEMP1 = byte; preserva BC/DE. Fora da RAM, byte a byte pelo
+    // escrever_memoria (mesmo efeito, sem atalho).
+    m.rotulo("preencher_ram");
+    m.push_bc();
+    m.push_de();
+    m.ld_r_r(REG_A, REG_H);
+    m.cp_imm(0x20);
+    m.jr_cond_rotulo(COND_NC, "preencher_ram_individual");
+    m.and_imm(0x07);
+    m.or_imm(0xc0);
+    m.ld_r_r(REG_H, REG_A);
+    m.ld_a_mem(TEMP1);
+    m.rotulo("preencher_ram_laco");
+    m.ld_hl_mais_a();
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_r_r(REG_A, REG_H);
+    m.cp_imm(0xc8);
+    m.jr_cond_rotulo(COND_NZ, "preencher_ram_ok");
+    m.ld_r_imm(REG_H, 0xc0);
+    m.rotulo("preencher_ram_ok");
+    m.ld_r_r(REG_A, REG_C);
+    m.dec_r(REG_B);
+    m.jr_cond_rotulo(COND_NZ, "preencher_ram_laco");
+    m.jp_rotulo("preencher_ram_fim");
+    m.rotulo("preencher_ram_individual");
+    m.ld_a_mem(TEMP1);
+    m.call_rotulo("escrever_memoria");
+    m.inc_hl();
+    m.dec_r(REG_B);
+    m.jr_cond_rotulo(COND_NZ, "preencher_ram_individual");
+    m.rotulo("preencher_ram_fim");
+    m.pop_de();
+    m.pop_bc();
+    m.ret();
 }
 
 fn montar_video(m: &mut Montador, config: ConfigRuntime) {
@@ -2459,6 +3794,24 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(QUADRO + 1);
     m.rotulo("video_quadro_ok");
     m.ld_a_mem(VIDEO_SUJO);
+    m.ld_r_r(REG_C, REG_A);
+    // Com bit estrutural/OAM ja sujo, a checagem do caminho
+    // completo (apos decidir_hud) resolve; aqui so quando nada
+    // forcaria a apresentacao completa.
+    m.and_imm(0x11);
+    m.ld_r_r(REG_A, REG_C);
+    m.jp_cond_rotulo(COND_NZ, "video_assinatura_ok");
+    // Assinatura da OAM vencida (faixa ligou/desligou na ISR,
+    // ctrl bits 3/5, $2004, DMA que copiou) forca apresentacao
+    // com reconversao mesmo se o DMA pulou e nada mais sujou.
+    m.call_rotulo("oam_assinatura_atual");
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(OAM_ASSINATURA);
+    m.cp_r(REG_B);
+    m.ld_r_r(REG_A, REG_C);
+    m.jp_cond_rotulo(COND_Z, "video_assinatura_ok");
+    m.or_imm(0x11);
+    m.rotulo("video_assinatura_ok");
     m.or_r(REG_A);
     m.ret_cond(COND_Z);
     m.ld_mem_a(VIDEO_SUJO_ATUAL);
@@ -2528,7 +3881,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.or_r(REG_A);
     m.jp_cond_rotulo(COND_Z, "video_wy_topo");
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.jp_cond_rotulo(COND_NZ, "video_wy_topo");
     m.ld_r_imm(REG_A, 16);
     m.jp_rotulo("video_wy_pronto");
@@ -2569,14 +3922,23 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // dela (copyright/menu). Escrever SCY=0 no meio do quadro
     // desfazia o deslocamento da ISR de STAT.
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.jp_cond_rotulo(COND_NZ, "video_scy_zero");
     m.ldh_a_imm(0x44); // LY
-    m.cp_imm(40);
+    m.cp_imm(if config.apresentacao == ModoApresentacaoRuntime::Refluxo { 48 } else { 40 });
     m.jp_cond_rotulo(COND_C, "video_scy_zero");
     m.cp_imm(144);
     m.jp_cond_rotulo(COND_NC, "video_scy_zero"); // VBlank: volta a 0
-    m.ld_r_imm(REG_A, 40);
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.ldh_a_imm(0x44);
+        m.cp_imm(64);
+        m.ld_r_imm(REG_A, 32);
+        m.jp_cond_rotulo(COND_C, "video_logo_scy_pronto");
+        m.ld_r_imm(REG_A, 40);
+        m.rotulo("video_logo_scy_pronto");
+    } else {
+        m.ld_r_imm(REG_A, 40);
+    }
     m.ldh_imm_a(0x42); // SCY
     m.jp_rotulo("video_origem_igual");
     m.rotulo("video_scy_zero");
@@ -2616,8 +3978,17 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(HUD_APRESENTADO);
     m.cp_r(REG_B);
     m.jp_cond_rotulo(COND_NZ, "video_completo");
+    // So rolagem (bit1) ou OAM (bit4, ja convertida acima quando
+    // a assinatura muda) nao precisam da apresentacao completa.
+    // Atributo (bit2) e paleta (bit3) precisam: o retorno antigo
+    // olhava so o bit0 estrutural e descartava sujeira so-de-
+    // atributo ja com o VIDEO_SUJO limpo na entrada -- a troca de
+    // cena do mapa ANTARCTICA subia os atributos byte a byte sem
+    // bit0, a pendencia se perdia e o continente ficava com os
+    // atributos do titulo (laranja, rota amarela, moldura ciano)
+    // a cena inteira (etapa 15, relato de cor/mapa no CGB-001).
     m.ld_a_mem(VIDEO_SUJO_ATUAL);
-    m.bit_r(0, REG_A);
+    m.and_imm(0x1d); // estrutural | atributo | paleta | OAM
     m.ret_cond(COND_Z);
     m.rotulo("video_completo");
     // Com NMI na fila (logica atrasada), preparar a apresentacao
@@ -2644,6 +4015,30 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(VIDEO_SUJO_ATUAL);
     m.or_r(REG_B);
     m.ld_mem_a(VIDEO_SUJO);
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        // Contador sem adiamento (etapa 12): mesmo pulando a
+        // preparacao completa sob backlog, o HUD refluido e barato
+        // e atualiza para o proximo VBlank (meta <= 2 VBlanks).
+        m.ld_a_mem(FAIXA_LINHA);
+        m.cp_imm(config.logo_linha);
+        m.jp_cond_rotulo(COND_Z, "video_skip_refluxo_fim");
+        m.ld_a_mem(FAIXA_CONTEUDO_SUJO);
+        m.and_imm(0x02); // so a linha do contador no skip
+        m.jp_cond_rotulo(COND_Z, "video_skip_refluxo_fim");
+        m.call_rotulo("refluxo_contador_direto");
+        m.ld_a_mem(HUD_ATIVO);
+        m.or_r(REG_A);
+        m.jp_cond_rotulo(COND_Z, "video_skip_refluxo_fim");
+        m.ld_a_mem(FAIXA_PENDENTE);
+        m.and_imm(0x0f);
+        m.jp_cond_rotulo(COND_Z, "video_skip_refluxo_fim");
+        m.ld_a_mem(APRESENTAR_BITS);
+        m.or_imm(0x20);
+        m.ld_mem_a(APRESENTAR_BITS);
+        m.ld_r_imm(REG_A, 1);
+        m.ld_mem_a(APRESENTAR_PENDENTE);
+        m.rotulo("video_skip_refluxo_fim");
+    }
     m.ret();
     m.rotulo("video_prepara_completo");
     // Registra a rolagem total desta copia: e a base do split de meio
@@ -2683,7 +4078,19 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.rotulo("video_base_y_pronta");
     m.ld_a_mem(VIDEO_SUJO_ATUAL);
     m.bit_r(4, REG_A);
+    m.jp_cond_rotulo(COND_NZ, "video_oam_aplica");
+    // decidir_hud acima pode ter trocado o modo depois da
+    // checagem da entrada: reconverte e marca o bit4 para o
+    // DMA FF46 da apresentacao incluir o buffer novo.
+    m.call_rotulo("oam_assinatura_atual");
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(OAM_ASSINATURA);
+    m.cp_r(REG_B);
     m.jp_cond_rotulo(COND_Z, "video_oam_limpa");
+    m.ld_a_mem(VIDEO_SUJO_ATUAL);
+    m.or_imm(0x10);
+    m.ld_mem_a(VIDEO_SUJO_ATUAL);
+    m.rotulo("video_oam_aplica");
     m.call_rotulo("aplicar_oam");
     m.rotulo("video_oam_limpa");
     // Janela: prepara no buffer WRAM durante o quadro visivel e
@@ -2707,7 +4114,27 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.rotulo("video_atributos_em_cache");
     // Faixa de HUD preparada nos buffers proprios, ainda durante o
     // quadro visivel, para transferir no mesmo VBlank da janela.
+    // Etapa 11: com NMI na fila e o HUD ja apresentado, adia o
+    // render da faixa para a proxima apresentacao sem backlog: as
+    // marcas sujas ficam, o conteudo mais novo e renderizado uma
+    // vez so (placar/tempo mudam mais devagar que a logica) e a
+    // faixa antiga continua na Window por alguns quadros. Na
+    // transicao do HUD (ligou/desligou) nunca adia.
+    if config.apresentacao != ModoApresentacaoRuntime::Refluxo {
+        m.ldh_a_imm((NMI_PENDENTE & 0xff) as u8);
+        m.and_imm(0x3f);
+        m.cp_imm(2);
+        m.jp_cond_rotulo(COND_C, "video_faixa_prepara");
+        m.ld_a_mem(HUD_ATIVO);
+        m.ld_r_r(REG_B, REG_A);
+        m.ld_a_mem(HUD_APRESENTADO);
+        m.cp_r(REG_B);
+        m.jp_cond_rotulo(COND_NZ, "video_faixa_prepara");
+        m.jp_rotulo("video_faixa_adiada");
+    }
+    m.rotulo("video_faixa_prepara");
     m.call_rotulo("copiar_hud");
+    m.rotulo("video_faixa_adiada");
     // Apresentacao assincrona: os buffers estao preparados; o GDMA,
     // as paletas e o DMA de OAM acontecem na interrupcao de VBlank
     // (rotina_vblank), sem prender a logica esperando o quadro do
@@ -2803,11 +4230,60 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ldh_imm_a(0x53);
     m.xor_r(REG_A);
     m.ldh_imm_a(0x54);
-    m.ld_r_imm(REG_A, 5); // GDMA, 6 blocos: 3 linhas de 32 tiles
+    m.ld_r_imm(REG_A, if config.apresentacao == ModoApresentacaoRuntime::Refluxo { 7 } else { 5 }); // GDMA: refluxo 8 blocos (4 linhas), comprimido 6
     m.ldh_imm_a(0x55);
     m.ld_r_imm(REG_A, 1);
     m.ldh_imm_a(0x70);
     m.ret();
+
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        // transferir_refluxo_gdma: mapa+atributos so das linhas
+        // destino pendentes (bits0-3), 32+32 bytes por linha.
+        m.rotulo("transferir_refluxo_gdma");
+        m.ld_a_mem(FAIXA_PENDENTE);
+        m.ld_r_r(REG_C, REG_A);
+        for linha in 0..4u16 {
+            m.ld_r_r(REG_A, REG_C);
+            m.bit_r(linha as u8, REG_A);
+            m.jp_cond_rotulo(COND_Z, &format!("gdma_refluxo_sem_linha{linha}"));
+            m.xor_r(REG_A);
+            m.ldh_imm_a(0x4f);
+            m.ld_r_imm(REG_A, ((HUD_BUFFER + linha * 32) >> 8) as u8);
+            m.ldh_imm_a(0x51);
+            m.ld_r_imm(REG_A, ((HUD_BUFFER + linha * 32) & 0xff) as u8);
+            m.ldh_imm_a(0x52);
+            m.ld_r_imm(REG_A, ((0x1c00 + linha * 32) >> 8) as u8);
+            m.ldh_imm_a(0x53);
+            m.ld_r_imm(REG_A, ((0x1c00 + linha * 32) & 0xff) as u8);
+            m.ldh_imm_a(0x54);
+            m.ld_r_imm(REG_A, 1); // 2 blocos: 32 bytes
+            m.ldh_imm_a(0x55);
+            m.ld_r_r(REG_A, REG_C);
+            m.bit_r(5, REG_A);
+            m.jp_cond_rotulo(COND_Z, &format!("gdma_refluxo_sem_attrs{linha}"));
+            m.ld_r_imm(REG_A, 1);
+            m.ldh_imm_a(0x4f);
+            m.ld_r_imm(REG_A, BANCO_WRAM_ATRIBUTOS);
+            m.ldh_imm_a(0x70);
+            m.ld_r_imm(REG_A, ((HUD_ATRIBUTOS + linha * 32) >> 8) as u8);
+            m.ldh_imm_a(0x51);
+            m.ld_r_imm(REG_A, ((HUD_ATRIBUTOS + linha * 32) & 0xff) as u8);
+            m.ldh_imm_a(0x52);
+            m.ld_r_imm(REG_A, ((0x1c00 + linha * 32) >> 8) as u8);
+            m.ldh_imm_a(0x53);
+            m.ld_r_imm(REG_A, ((0x1c00 + linha * 32) & 0xff) as u8);
+            m.ldh_imm_a(0x54);
+            m.ld_r_imm(REG_A, 1);
+            m.ldh_imm_a(0x55);
+            m.ld_r_imm(REG_A, 1);
+            m.ldh_imm_a(0x70);
+            m.rotulo(&format!("gdma_refluxo_sem_attrs{linha}"));
+            m.rotulo(&format!("gdma_refluxo_sem_linha{linha}"));
+        }
+        m.xor_r(REG_A);
+        m.ldh_imm_a(0x4f);
+        m.ret();
+    }
 
     // transferir_faixa_tiles_gdma: tiles comprimidos do banco 4 da
     // WRAM para $9000 da VRAM banco 0, so as linhas pendentes
@@ -2893,6 +4369,12 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // na contagem e a faixa expira pela histerese; render
     // desligado sustentado tambem desativa.
     m.rotulo("decidir_hud");
+    if config.apresentacao == ModoApresentacaoRuntime::Desligada {
+        m.xor_r(REG_A);
+        m.ld_mem_a(HUD_ATIVO);
+        m.ld_mem_a(FAIXA_TRANSFERIDA);
+        m.ret();
+    }
     // Sem escrita nas linhas candidatas desde a ultima contagem, a
     // decisao continua valendo: recontar 256 tiles a cada quadro
     // estrutural custava caro na partida.
@@ -2910,24 +4392,14 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // 10-11, E=linhas 12-13, FAIXA_RASCUNHO=linhas 10-11 fora do
     // corte (colunas <6 ou >25). A linha 9 e so o respiro do logo:
     // entra na faixa como esta, sem contar para a decisao.
+    // Etapa 7: laco especializado por linha, coluna derivada de
+    // L&31, sem VIDEO_LINHA/VIDEO_COLUNA em memoria por tile.
     m.xor_r(REG_A);
     m.ld_mem_a(FAIXA_RASCUNHO);
-    m.ld_mem_a(VIDEO_LINHA);
     m.ld_r_imm(REG_B, 0);
     m.ld_r_imm(REG_C, 0);
     m.ld_r_imm(REG_D, 0);
     m.ld_r_imm(REG_E, 0);
-    m.rotulo("faixa_conta_linha");
-    // Linha da nametable: indice 0-2 -> 3-5, indice 3-7 -> 9-13.
-    m.ld_a_mem(VIDEO_LINHA);
-    m.cp_imm(3);
-    m.jp_cond_rotulo(COND_C, "faixa_conta_linha_hud");
-    m.add_a_imm(6);
-    m.jp_rotulo("faixa_conta_linha_pronta");
-    m.rotulo("faixa_conta_linha_hud");
-    m.add_a_imm(3);
-    m.rotulo("faixa_conta_linha_pronta");
-    m.ld_mem_a(VIDEO_TEMP); // linha fonte
     m.ld_r_imm(REG_A, BANCO_WRAM_VIDEO);
     m.ldh_imm_a(0x70);
     m.call_rotulo("hud_fisica");
@@ -2935,80 +4407,88 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.add_a_r(REG_A);
     m.add_a_imm(0xd0);
     m.ld_r_r(REG_H, REG_A);
-    m.ld_r_imm(REG_L, 0);
-    // HL += linha*32
-    m.ld_a_mem(VIDEO_TEMP);
-    m.ld_r_r(REG_A, REG_A);
-    for _ in 0..5 {
-        m.add_a_r(REG_A);
+    m.ld_r_imm(REG_L, (config.hud_linha as u16 * 32) as u8); // linha do HUD
+    if config.hud_linha >= 8 {
+        m.inc_r(REG_H);
     }
-    // A = (linha*32) & 0xFF; o carry de linha>=8 vai para H.
-    m.ld_r_r(REG_L, REG_A);
-    m.ld_a_mem(VIDEO_TEMP);
-    m.cp_imm(8);
-    m.jp_cond_rotulo(COND_C, "faixa_conta_hl_pronto");
-    m.inc_r(REG_H);
-    m.rotulo("faixa_conta_hl_pronto");
-    m.xor_r(REG_A);
-    m.ld_mem_a(VIDEO_COLUNA);
-    m.rotulo("faixa_conta_tile");
-    m.ld_a_hl_mais();
-    m.or_r(REG_A);
-    m.jp_cond_rotulo(COND_Z, "faixa_conta_proximo");
-    m.ld_a_mem(VIDEO_LINHA);
-    m.cp_imm(2);
-    m.jp_cond_rotulo(COND_C, "faixa_conta_hud");
-    m.jp_cond_rotulo(COND_Z, "faixa_conta_linha5");
-    m.cp_imm(4);
-    m.jp_cond_rotulo(COND_C, "faixa_conta_proximo"); // linha 9: respiro
-    m.cp_imm(6);
-    m.jp_cond_rotulo(COND_C, "faixa_conta_logo");
-    m.inc_r(REG_E);
-    m.jp_rotulo("faixa_conta_proximo");
-    m.rotulo("faixa_conta_hud");
-    m.inc_r(REG_B);
-    m.jp_rotulo("faixa_conta_proximo");
-    m.rotulo("faixa_conta_linha5");
-    m.inc_r(REG_C);
-    m.jp_rotulo("faixa_conta_proximo");
-    m.rotulo("faixa_conta_logo");
-    m.inc_r(REG_D);
-    m.ld_a_mem(VIDEO_COLUNA);
-    m.cp_imm(6);
-    m.jp_cond_rotulo(COND_C, "faixa_conta_fora");
-    m.cp_imm(26);
-    m.jp_cond_rotulo(COND_C, "faixa_conta_proximo");
-    m.rotulo("faixa_conta_fora");
-    m.ld_a_mem(FAIXA_RASCUNHO);
-    m.inc_r(REG_A);
-    m.ld_mem_a(FAIXA_RASCUNHO);
-    m.rotulo("faixa_conta_proximo");
-    m.ld_a_mem(VIDEO_COLUNA);
-    m.inc_r(REG_A);
-    m.ld_mem_a(VIDEO_COLUNA);
-    m.cp_imm(32);
-    m.jp_cond_rotulo(COND_NZ, "faixa_conta_tile");
-    m.ld_a_mem(VIDEO_LINHA);
-    m.inc_r(REG_A);
-    m.ld_mem_a(VIDEO_LINHA);
-    m.cp_imm(3);
-    m.jp_cond_rotulo(COND_NZ, "faixa_conta_mais");
+    // (rotulo, contador) das linhas simples em sequencia.
+    for (rotulo, contador) in [
+        ("faixa_conta_l3", REG_B),
+        ("faixa_conta_l4", REG_B),
+        ("faixa_conta_l5", REG_C),
+    ] {
+        let proximo = format!("{rotulo}_proximo");
+        m.rotulo(rotulo);
+        m.ld_a_hl_mais();
+        m.or_r(REG_A);
+        m.jr_cond_rotulo(COND_Z, &proximo);
+        m.inc_r(contador);
+        m.rotulo(&proximo);
+        m.ld_r_r(REG_A, REG_L);
+        m.and_imm(31);
+        m.jr_cond_rotulo(COND_NZ, rotulo);
+    }
     // Linhas 3-5 contadas: se o HUD ja passou (denso em 3-4, linha
     // 5 quase vazia), nao conta as linhas do logo.
     m.ld_r_r(REG_A, REG_B);
     m.cp_imm(16);
-    m.jp_cond_rotulo(COND_C, "faixa_conta_mais");
+    m.jr_cond_rotulo(COND_C, "faixa_conta_logo_linhas");
     m.ld_r_r(REG_A, REG_C);
     m.cp_imm(5);
-    m.jp_cond_rotulo(COND_NC, "faixa_conta_mais");
+    m.jr_cond_rotulo(COND_NC, "faixa_conta_logo_linhas");
     m.ld_r_imm(REG_A, 1);
     m.ldh_imm_a(0x70);
-    m.ld_r_imm(REG_A, 3);
+    m.ld_r_imm(REG_A, config.hud_linha);
     m.jp_rotulo("faixa_ativa");
-    m.rotulo("faixa_conta_mais");
-    m.ld_a_mem(VIDEO_LINHA);
-    m.cp_imm(8);
-    m.jp_cond_rotulo(COND_NZ, "faixa_conta_linha");
+    m.rotulo("faixa_conta_logo_linhas");
+    // Avanca do respiro do HUD para a primeira linha do logo.
+    if config.hud_linha == 3 && config.logo_linha == 9 {
+        m.ld_r_r(REG_A, REG_L);
+        m.add_a_imm(128);
+        m.ld_r_r(REG_L, REG_A);
+        m.jr_cond_rotulo(COND_NC, "faixa_conta_l10");
+        m.inc_r(REG_H);
+    } else {
+        m.ld_bc_imm(((config.logo_linha as i32 + 1 - (config.hud_linha as i32 + 3)) * 32) as u16);
+        m.add_hl_bc();
+    }
+    for rotulo in ["faixa_conta_l10", "faixa_conta_l11"] {
+        let proximo = format!("{rotulo}_proximo");
+        let fora = format!("{rotulo}_fora");
+        m.rotulo(rotulo);
+        m.ld_a_hl_mais();
+        m.or_r(REG_A);
+        m.jr_cond_rotulo(COND_Z, &proximo);
+        m.inc_r(REG_D);
+        // Fora do corte: coluna (L-1)&31 < 6 ou > 25.
+        m.ld_r_r(REG_A, REG_L);
+        m.dec_r(REG_A);
+        m.and_imm(31);
+        m.cp_imm(6);
+        m.jr_cond_rotulo(COND_C, &fora);
+        m.cp_imm(26);
+        m.jr_cond_rotulo(COND_C, &proximo);
+        m.rotulo(&fora);
+        m.ld_a_mem(FAIXA_RASCUNHO);
+        m.inc_r(REG_A);
+        m.ld_mem_a(FAIXA_RASCUNHO);
+        m.rotulo(&proximo);
+        m.ld_r_r(REG_A, REG_L);
+        m.and_imm(31);
+        m.jr_cond_rotulo(COND_NZ, rotulo);
+    }
+    for rotulo in ["faixa_conta_l12", "faixa_conta_l13"] {
+        let proximo = format!("{rotulo}_proximo");
+        m.rotulo(rotulo);
+        m.ld_a_hl_mais();
+        m.or_r(REG_A);
+        m.jr_cond_rotulo(COND_Z, &proximo);
+        m.inc_r(REG_E);
+        m.rotulo(&proximo);
+        m.ld_r_r(REG_A, REG_L);
+        m.and_imm(31);
+        m.jr_cond_rotulo(COND_NZ, rotulo);
+    }
     m.ld_r_imm(REG_A, 1);
     m.ldh_imm_a(0x70);
     // HUD: denso nas linhas 3-4 e linha 5 quase vazia.
@@ -3018,10 +4498,13 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_A, REG_C);
     m.cp_imm(5);
     m.jp_cond_rotulo(COND_NC, "faixa_tenta_logo");
-    m.ld_r_imm(REG_A, 3);
+    m.ld_r_imm(REG_A, config.hud_linha);
     m.jp_rotulo("faixa_ativa");
     m.rotulo("faixa_tenta_logo");
-    if !config.tem_chr {
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo && !config.logo_ativo {
+        m.jp_rotulo("faixa_falhou");
+    }
+    if !config.tem_chr && config.apresentacao != ModoApresentacaoRuntime::Refluxo {
         // Sem CHR ROM nao ha de onde renderizar a compressao; o
         // logo fica no corte puro (o HUD usa a copia sem compressao).
         m.jp_rotulo("faixa_falhou");
@@ -3035,7 +4518,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_A, REG_E);
     m.cp_imm(5);
     m.jp_cond_rotulo(COND_NC, "faixa_falhou");
-    m.ld_r_imm(REG_A, 9);
+    m.ld_r_imm(REG_A, config.logo_linha);
     m.rotulo("faixa_ativa");
     // A = linha fonte candidata. Trava fisica/padrao/origem na
     // ativacao, na troca de faixa E quando qualquer valor travado
@@ -3069,12 +4552,12 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // faixa em WY=16 e copyright/menu abaixo com SCY=40.
     // Antes y0=10 cortava o Konami fora da tela.
     m.ld_a_mem(VIDEO_TEMP);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.jp_cond_rotulo(COND_Z, "faixa_y0_logo");
-    m.ld_r_imm(REG_A, 10);
+    m.ld_r_imm(REG_A, config.hud_linha + 7);
     m.jp_rotulo("faixa_y0_base");
     m.rotulo("faixa_y0_logo");
-    m.ld_r_imm(REG_A, 4);
+    m.ld_r_imm(REG_A, config.logo_linha.saturating_sub(5));
     m.rotulo("faixa_y0_base");
     m.ld_mem_a(FAIXA_LAYOUT_TEMP + 3);
     if config.espelhamento != Espelhamento::Vertical {
@@ -3142,8 +4625,10 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(FAIXA_Y0);
     // Conteudo novo: re-renderiza, retransfere tudo e a Window so
     // volta quando a transferencia acontecer (ou neste VBlank).
-    m.ld_r_imm(REG_A, 1);
+    m.ld_r_imm(REG_A, 0x7f); // retrava: compara tudo
     m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    m.ld_r_imm(REG_A, 7);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
     m.xor_r(REG_A);
     m.ld_mem_a(FAIXA_LAYOUT_VALIDO);
     m.ld_mem_a(SPLIT_VALIDO);
@@ -3187,7 +4672,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(HUD_ATIVO);
     m.or_r(REG_A);
     m.ret_cond(COND_Z);
-    if !config.tem_chr {
+    if !config.tem_chr && config.apresentacao != ModoApresentacaoRuntime::Refluxo {
         m.jp_rotulo("copiar_hud_sem_chr");
     }
     // Handshake do buffer unico: enquanto prepara, a ISR nao
@@ -3200,6 +4685,11 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // (faixa_respiro_opaco), escondendo sprites atras do BG como o
     // cenario opaco fazia no NES. Sem paleta assim, $FF e o respiro
     // fica transparente como antes.
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.ld_a_mem(FAIXA_PENDENTE);
+        m.bit_r(4, REG_A);
+        m.jp_cond_rotulo(COND_NZ, "faixa_respiro_busca_pronta");
+    }
     m.ld_r_imm(REG_A, 0xff);
     m.ld_mem_a(FAIXA_RESPIRO_PALETA);
     m.ld_hl_imm(PALETA + 1);
@@ -3244,17 +4734,49 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.rotulo("faixa_suja_assinatura");
     m.ld_r_imm(REG_A, 7); // as 3 linhas sujas
     m.ld_mem_a(FAIXA_LINHA_SUJA);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
     m.ld_a_mem(FAIXA_PENDENTE);
     m.or_imm(0x08); // atributos/mapa tambem vao no proximo GDMA
     m.ld_mem_a(FAIXA_PENDENTE);
     m.jp_rotulo("faixa_atualiza_cache");
     m.rotulo("faixa_assinatura_ok");
-    // Sem escrita nas linhas fonte desde a ultima comparacao, o
-    // cache continua valendo (comparar 120 bytes alternando bancos
-    // a cada apresentacao estrutural custava caro na partida).
+    // Sem escrita nas linhas fonte do sabor ativo desde a ultima
+    // comparacao, o cache continua valendo (comparar 120 bytes
+    // alternando bancos a cada apresentacao estrutural custava
+    // caro na partida). Etapa 11: FAIXA_CONTEUDO_SUJO e mascara
+    // de linhas; so as linhas marcadas do sabor ativo comparam, e
+    // so esses bits (mais o de atributo) sao consumidos -- os do
+    // outro sabor ficam, a retrava marca tudo de qualquer forma.
+    m.ld_a_mem(FAIXA_LINHA);
+    m.cp_imm(config.logo_linha);
+    m.jp_cond_rotulo(COND_NZ, "faixa_compara_mascara_hud");
     m.ld_a_mem(FAIXA_CONTEUDO_SUJO);
+    for _ in 0..3 {
+        m.srl_r(REG_A); // linhas 9-11 -> bits0-2
+    }
+    m.ld_r_imm(REG_C, 0x87); // consome bits3-5 e o de atributo
+    m.jp_rotulo("faixa_compara_mascara_pronta");
+    m.rotulo("faixa_compara_mascara_hud");
+    m.ld_a_mem(FAIXA_CONTEUDO_SUJO); // linhas 3-5 ja nos bits0-2
+    m.ld_r_imm(REG_C, 0xb8); // consome bits0-2 e o de atributo
+    m.rotulo("faixa_compara_mascara_pronta");
+    m.and_imm(0x07);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(FAIXA_CONTEUDO_SUJO);
+    m.bit_r(6, REG_A); // atributo: todas as linhas do sabor
+    m.jp_cond_rotulo(COND_Z, "faixa_compara_mascara_ok");
+    m.ld_r_imm(REG_B, 7);
+    m.rotulo("faixa_compara_mascara_ok");
+    m.ld_r_r(REG_A, REG_B);
     m.or_r(REG_A);
-    m.jp_cond_rotulo(COND_NZ, "faixa_compara_linhas");
+    m.jp_cond_rotulo(COND_Z, "faixa_sem_conteudo");
+    m.ld_r_r(REG_A, REG_B);
+    m.ld_mem_a(FAIXA_COMPARA_MASCARA);
+    m.ld_a_mem(FAIXA_CONTEUDO_SUJO);
+    m.and_r(REG_C);
+    m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
+    m.jp_rotulo("faixa_compara_linhas");
+    m.rotulo("faixa_sem_conteudo");
     m.xor_r(REG_A);
     m.ld_mem_a(FAIXA_PREPARANDO);
     m.ld_r_imm(REG_A, 1);
@@ -3262,9 +4784,16 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ret();
     m.rotulo("faixa_compara_linhas");
     m.xor_r(REG_A);
-    m.ld_mem_a(FAIXA_CONTEUDO_SUJO);
     m.ld_mem_a(VIDEO_LINHA);
     m.rotulo("faixa_compara_linha");
+    // Linha fora da mascara: fonte igual a do cache por
+    // construcao (nenhuma escrita mudou byte dela desde a ultima
+    // comparacao); pula tiles e atributos dela. A mascara anda
+    // um bit por linha (carry = linha marcada).
+    m.ld_a_mem(FAIXA_COMPARA_MASCARA);
+    m.srl_r(REG_A);
+    m.ld_mem_a(FAIXA_COMPARA_MASCARA);
+    m.jp_cond_rotulo(COND_NC, "faixa_compara_proxima");
     m.xor_r(REG_A);
     m.ld_mem_a(FAIXA_SUJO);
     // Tiles da linha: HL = fonte na sombra (mapeamento por
@@ -3293,6 +4822,11 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.xor_r(REG_A);
     m.ld_mem_a(FAIXA_SUJO);
     m.rotulo("faixa_compara_attrs");
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.ld_a_mem(FAIXA_RASCUNHO + 12);
+        m.or_r(REG_A);
+        m.jp_cond_rotulo(COND_NZ, "faixa_compara_proxima");
+    }
     m.xor_r(REG_A);
     m.ld_mem_a(FAIXA_SUJO);
     // Atributos fonte da linha: 8 bytes.
@@ -3316,11 +4850,18 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_Z, "faixa_compara_proxima");
     // Atributo mudou: a linha re-renderiza (paleta do quadrante) e
     // os atributos de destino sao recalculados/transferidos. Tile
-    // sozinho (digito do placar) nao paga esse custo.
+    // sozinho (digito do placar) nao paga esse custo. O opaco da
+    // linha inteira refaz: a paleta de destino pode ter mudado
+    // tambem nos grupos com cache-hit.
     m.ld_a_mem(FAIXA_PENDENTE);
     m.or_imm(0x08);
     m.ld_mem_a(FAIXA_PENDENTE);
     m.call_rotulo("faixa_marca_linha_suja");
+    m.ld_a_mem(FAIXA_LINHA_SUJA);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(FAIXA_OPACO_FORCA);
+    m.or_r(REG_B);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
     m.rotulo("faixa_compara_proxima");
     m.ld_a_mem(VIDEO_LINHA);
     m.inc_r(REG_A);
@@ -3336,6 +4877,11 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ldh_imm_a(0x70);
     m.ret();
     m.rotulo("faixa_atualiza_cache");
+    // Mascara deslocavel das linhas sujas para a copia de
+    // atributos abaixo (FAIXA_COMPARA_MASCARA esta morta aqui;
+    // na assinatura divergente ela nem foi montada).
+    m.ld_a_mem(FAIXA_LINHA_SUJA);
+    m.ld_mem_a(FAIXA_COMPARA_MASCARA);
     // Copia tiles e atributos fonte para o cache e a assinatura,
     // so das linhas sujas (a limpa ja esta igual no cache).
     // Fonte por linha (logo nao contiguo: 5,10,11).
@@ -3366,6 +4912,13 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_LINHA);
     m.rotulo("faixa_copia_attrs");
+    // So a linha suja copia atributos para o cache (etapa 11): a
+    // limpa ja tem os atributos iguais no cache (comparados
+    // quando a mascara a incluiu; atributo novo marca todas).
+    m.ld_a_mem(FAIXA_COMPARA_MASCARA);
+    m.srl_r(REG_A);
+    m.ld_mem_a(FAIXA_COMPARA_MASCARA);
+    m.jp_cond_rotulo(COND_NC, "faixa_copia_attrs_proxima");
     m.call_rotulo("faixa_fonte_atributos");
     m.ld_de_imm(FAIXA_CACHE + 96);
     m.ld_a_mem(VIDEO_LINHA);
@@ -3381,6 +4934,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.rotulo("faixa_copia_attrs_de");
     m.ld_r_imm(REG_B, 8);
     m.call_rotulo("faixa_copia");
+    m.rotulo("faixa_copia_attrs_proxima");
     m.ld_a_mem(VIDEO_LINHA);
     m.inc_r(REG_A);
     m.ld_mem_a(VIDEO_LINHA);
@@ -3395,6 +4949,10 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_mem_a(FAIXA_CACHE + 121);
     m.ld_a_mem(FAIXA_PADRAO);
     m.ld_mem_a(FAIXA_CACHE + 122);
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.jp_rotulo("refluxo_construir");
+    }
+    if config.apresentacao != ModoApresentacaoRuntime::Refluxo {
     // Layout 28->20 (etapa 5): recalcula quando invalido
     // (ativacao/retrava ou conteudo novo em coluna descartada).
     m.ld_a_mem(FAIXA_LAYOUT_VALIDO);
@@ -3511,7 +5069,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_Z, "faixa_atributos_destino");
     m.ld_r_r(REG_C, REG_A);
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(3);
+    m.cp_imm(config.hud_linha);
     m.jp_cond_rotulo(COND_Z, "faixa_atributos_respiro_hud");
     m.xor_r(REG_A); // logo: respiro e a linha 0
     m.jp_rotulo("faixa_atributos_respiro_compara");
@@ -3578,6 +5136,15 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
         m.rotulo(&format!("faixa_atributos_sem_carry{linha}"));
     }
     m.rotulo("faixa_render_prepara");
+    // Mascara de grupos renderizados desta chamada (etapa 11):
+    // zerada aqui, o render28 marca cada cache-miss e o opaco
+    // so itera os grupos marcados (render32 forca linha toda).
+    m.ld_r_imm(REG_A, BANCO_WRAM_FAIXA);
+    m.ldh_imm_a(0x70);
+    m.xor_r(REG_A);
+    for i in 0..3u16 {
+        m.ld_mem_a(FAIXA_GRUPOS_RENDERIZADOS + i);
+    }
     m.ld_a_mem(FAIXA_MODO28);
     m.or_r(REG_A);
     m.jp_cond_rotulo(COND_NZ, "faixa_render28");
@@ -3820,11 +5387,22 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // sprite. Generaliza o respiro opaco anterior (so a linha de
     // respiro, so com a paleta achada). Entrada/saida com o banco
     // WRAM da faixa selecionado.
+    //
+    // Etapa 11: so os grupos renderizados nesta chamada
+    // (cache-miss, FAIXA_GRUPOS_RENDERIZADOS) passam pelo opaco;
+    // grupo com cache-hit ja esta opaco da renderizacao dele e
+    // paleta/atributo nao mudaram desde entao. Linha forcada em
+    // FAIXA_OPACO_FORCA (paleta/atributo/assinatura/layout/
+    // retrava/lote/ctrl/boot) ou render32 (sem cache de grupo)
+    // refaz a linha toda, como antes. A forca da linha limpa ao
+    // fim da linha suja; linha nao suja mantem a forca pendente.
+    // VIDEO_TEMP2 guarda a mascara de grupos da linha e
+    // VIDEO_TEMP o grupo corrente; FAIXA_SUJO conta os 5 tiles.
     m.rotulo("faixa_opaco_geral");
     m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_LINHA);
     m.rotulo("faixa_opaco_linha");
-    // Linha suja?
+    // Linha suja? B = bit da linha.
     m.ld_r_imm(REG_B, 1);
     m.ld_a_mem(VIDEO_LINHA);
     m.or_r(REG_A);
@@ -3837,6 +5415,26 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(FAIXA_LINHA_SUJA);
     m.and_r(REG_B);
     m.jp_cond_rotulo(COND_Z, "faixa_opaco_proxima");
+    // Mascara de grupos: forcada ou render32 = os 4 grupos.
+    m.ld_a_mem(FAIXA_MODO28);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_Z, "faixa_opaco_todos_grupos");
+    m.ld_a_mem(FAIXA_OPACO_FORCA);
+    m.and_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "faixa_opaco_todos_grupos");
+    m.ld_a_mem(VIDEO_LINHA);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.ld_hl_imm(FAIXA_GRUPOS_RENDERIZADOS);
+    m.add_hl_de();
+    m.ld_r_r(REG_A, REG_HL);
+    m.jp_rotulo("faixa_opaco_mascara_pronta");
+    m.rotulo("faixa_opaco_todos_grupos");
+    m.ld_r_imm(REG_A, 0x0f);
+    m.rotulo("faixa_opaco_mascara_pronta");
+    m.ld_mem_a(VIDEO_TEMP2);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_Z, "faixa_opaco_limpa_forca");
     // Atributos da linha (banco 3) -> rascunho.
     m.ld_r_imm(REG_A, BANCO_WRAM_ATRIBUTOS);
     m.ldh_imm_a(0x70);
@@ -3859,7 +5457,22 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_imm(REG_A, BANCO_WRAM_FAIXA);
     m.ldh_imm_a(0x70);
     m.xor_r(REG_A);
+    m.ld_mem_a(VIDEO_TEMP); // grupo 0-3
+    m.rotulo("faixa_opaco_grupo");
+    // Grupo marcado? A mascara anda um bit por grupo.
+    m.ld_a_mem(VIDEO_TEMP2);
+    m.srl_r(REG_A);
+    m.ld_mem_a(VIDEO_TEMP2);
+    m.jp_cond_rotulo(COND_NC, "faixa_opaco_proximo_grupo");
+    // Coluna inicial do grupo (grupo*5) e 5 tiles por grupo.
+    m.ld_a_mem(VIDEO_TEMP);
+    m.ld_r_r(REG_B, REG_A);
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_B);
     m.ld_mem_a(VIDEO_COLUNA);
+    m.ld_r_imm(REG_A, 5);
+    m.ld_mem_a(FAIXA_SUJO);
     m.rotulo("faixa_opaco_tile");
     // Paleta do tile: cor 1 == cor de fundo?
     m.ld_a_mem(VIDEO_COLUNA);
@@ -3916,8 +5529,35 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(VIDEO_COLUNA);
     m.inc_r(REG_A);
     m.ld_mem_a(VIDEO_COLUNA);
-    m.cp_imm(20);
+    m.ld_a_mem(FAIXA_SUJO);
+    m.dec_r(REG_A);
+    m.ld_mem_a(FAIXA_SUJO);
     m.jp_cond_rotulo(COND_NZ, "faixa_opaco_tile");
+    m.rotulo("faixa_opaco_proximo_grupo");
+    m.ld_a_mem(VIDEO_TEMP);
+    m.inc_r(REG_A);
+    m.ld_mem_a(VIDEO_TEMP);
+    m.cp_imm(4);
+    m.jp_cond_rotulo(COND_NZ, "faixa_opaco_grupo");
+    m.rotulo("faixa_opaco_limpa_forca");
+    // Linha suja processada: a forca dela foi atendida (linha
+    // toda, ou grupos renderizados com paleta/atributo estaveis
+    // desde a ultima forca). B = bit da linha, recalculado.
+    m.ld_r_imm(REG_B, 1);
+    m.ld_a_mem(VIDEO_LINHA);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_Z, "faixa_opaco_limpa_testar");
+    m.rotulo("faixa_opaco_limpa_bit");
+    m.sla_r(REG_B);
+    m.dec_r(REG_A);
+    m.jp_cond_rotulo(COND_NZ, "faixa_opaco_limpa_bit");
+    m.rotulo("faixa_opaco_limpa_testar");
+    m.ld_r_r(REG_A, REG_B);
+    m.cpl();
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(FAIXA_OPACO_FORCA);
+    m.and_r(REG_B);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
     m.rotulo("faixa_opaco_proxima");
     m.ld_a_mem(VIDEO_LINHA);
     m.inc_r(REG_A);
@@ -3971,29 +5611,30 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_hl_imm(FAIXA_ATRIBUTOS_RASCUNHO);
     m.add_hl_de();
     m.ld_r_r(REG_A, REG_HL); // tile
-    m.ld_r_r(REG_B, REG_A);
-    for _ in 0..4 {
-        m.add_a_r(REG_A);
-    }
-    m.ld_r_r(REG_L, REG_A);
-    m.ld_r_r(REG_A, REG_B);
-    for _ in 0..4 {
-        m.srl_r(REG_A);
-    }
-    m.add_a_imm(0x40);
-    m.ld_r_r(REG_C, REG_A);
-    m.ld_a_mem(FAIXA_PADRAO);
-    m.add_a_r(REG_C);
-    m.ld_r_r(REG_H, REG_A);
-    m.xor_r(REG_A);
-    m.ld_r_imm(REG_B, 16);
     m.rotulo("faixa_layout_or");
-    m.or_r(REG_HL);
-    m.inc_hl();
-    m.dec_r(REG_B);
-    m.jp_cond_rotulo(COND_NZ, "faixa_layout_or");
+    m.ld_r_r(REG_B, REG_A);
+    for _ in 0..3 { m.srl_r(REG_A); }
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.ld_hl_rotulo("faixa_tiles_vazios");
+    m.add_hl_de();
+    m.ld_a_mem(FAIXA_PADRAO);
     m.or_r(REG_A);
-    m.jp_cond_rotulo(COND_Z, "faixa_layout_proximo");
+    m.jr_cond_rotulo(COND_Z, "faixa_layout_vazio_padrao");
+    m.ld_de_imm(32);
+    m.add_hl_de();
+    m.rotulo("faixa_layout_vazio_padrao");
+    m.ld_r_r(REG_A, REG_B);
+    m.and_imm(0x07);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.push_hl();
+    m.ld_hl_rotulo("mascara_bit");
+    m.add_hl_de();
+    m.ld_r_r(REG_A, REG_HL);
+    m.pop_hl();
+    m.and_r(REG_HL);
+    m.jp_cond_rotulo(COND_NZ, "faixa_layout_proximo"); // vazio: candidata fica
     // Tem tinta: limpa o bit da coluna nas candidatas.
     m.ld_a_mem(VIDEO_COLUNA);
     m.ld_r_r(REG_C, REG_A);
@@ -4007,16 +5648,14 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_A, REG_C);
     m.and_imm(0x07);
     m.ld_r_r(REG_C, REG_A);
-    m.ld_r_imm(REG_A, 1);
     m.rotulo("faixa_layout_mascara");
-    m.ld_r_r(REG_D, REG_A);
-    m.ld_r_r(REG_A, REG_C);
-    m.or_r(REG_A);
-    m.ld_r_r(REG_A, REG_D);
-    m.jp_cond_rotulo(COND_Z, "faixa_layout_mascara_pronta");
-    m.add_a_r(REG_A);
-    m.dec_r(REG_C);
-    m.jp_rotulo("faixa_layout_mascara");
+    m.ld_r_r(REG_E, REG_C);
+    m.ld_r_imm(REG_D, 0);
+    m.push_hl();
+    m.ld_hl_rotulo("mascara_bit");
+    m.add_hl_de();
+    m.ld_r_r(REG_A, REG_HL);
+    m.pop_hl();
     m.rotulo("faixa_layout_mascara_pronta");
     m.cpl();
     m.and_r(REG_HL);
@@ -4135,17 +5774,13 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
         m.ld_r_r(REG_A, REG_C);
         m.and_imm(0x07);
         m.ld_r_r(REG_C, REG_A);
-        m.ld_r_imm(REG_A, 1);
-        m.rotulo(&format!("faixa_layout_bitmap{j}"));
-        m.ld_r_r(REG_D, REG_A);
-        m.ld_r_r(REG_A, REG_C);
-        m.or_r(REG_A);
-        m.ld_r_r(REG_A, REG_D);
-        m.jp_cond_rotulo(COND_Z, &format!("faixa_layout_bitmap_pronto{j}"));
-        m.add_a_r(REG_A);
-        m.dec_r(REG_C);
-        m.jp_rotulo(&format!("faixa_layout_bitmap{j}"));
-        m.rotulo(&format!("faixa_layout_bitmap_pronto{j}"));
+        m.ld_r_r(REG_E, REG_C);
+        m.ld_r_imm(REG_D, 0);
+        m.push_hl();
+        m.ld_hl_rotulo("mascara_bit");
+        m.add_hl_de();
+        m.ld_r_r(REG_A, REG_HL);
+        m.pop_hl();
         m.or_r(REG_HL);
         m.ld_r_r(REG_HL, REG_A);
     }
@@ -4206,6 +5841,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // Layout novo: re-renderiza tudo e recalcula atributos.
     m.ld_r_imm(REG_A, 7);
     m.ld_mem_a(FAIXA_LINHA_SUJA);
+    m.ld_mem_a(FAIXA_OPACO_FORCA);
     m.ld_a_mem(FAIXA_PENDENTE);
     m.or_imm(0x0f);
     m.ld_mem_a(FAIXA_PENDENTE);
@@ -4232,18 +5868,14 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.add_hl_de();
     m.ld_r_r(REG_A, REG_C);
     m.and_imm(0x07);
-    m.ld_r_r(REG_C, REG_A);
-    m.ld_r_imm(REG_A, 1);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.push_hl();
+    m.ld_hl_rotulo("mascara_bit");
+    m.add_hl_de();
+    m.ld_r_r(REG_A, REG_HL);
+    m.pop_hl();
     m.rotulo("faixa_layout_bit_desloca");
-    m.ld_r_r(REG_D, REG_A);
-    m.ld_r_r(REG_A, REG_C);
-    m.or_r(REG_A);
-    m.ld_r_r(REG_A, REG_D);
-    m.jp_cond_rotulo(COND_Z, "faixa_layout_bit_pronto");
-    m.add_a_r(REG_A);
-    m.dec_r(REG_C);
-    m.jp_rotulo("faixa_layout_bit_desloca");
-    m.rotulo("faixa_layout_bit_pronto");
     m.and_r(REG_HL);
     m.ret_cond(COND_Z);
     m.ld_r_imm(REG_A, 1);
@@ -4306,54 +5938,169 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.xor_r(REG_A);
     m.ld_mem_a(VIDEO_COLUNA); // grupo 0-3
     m.rotulo("faixa28_grupo");
-    // Coleta os 7 tiles mantidos do grupo.
+    // Coleta os 7 tiles mantidos do grupo e pre-computa a base CHR
+    // de cada um (etapa 7: antes grupo*7, linha*32 e o endereco
+    // CHR eram recalculados por tile e por linha de pixel).
+    // HL = FAIXA_COLUNAS + grupo*7, DE = FAIXA_CACHE + linha*32.
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.ld_r_r(REG_B, REG_A);
+    for _ in 0..3 {
+        m.add_a_r(REG_A);
+    }
+    m.sub_r(REG_B); // grupo*7
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.ld_hl_imm(FAIXA_COLUNAS);
+    m.add_hl_de();
+    m.push_hl();
+    m.ld_a_mem(VIDEO_LINHA);
+    for _ in 0..5 {
+        m.add_a_r(REG_A);
+    }
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.ld_hl_imm(FAIXA_CACHE);
+    m.add_hl_de();
+    m.ld_r_r(REG_E, REG_L);
+    m.ld_r_r(REG_D, REG_H);
+    m.pop_hl();
     for t in 0..7u16 {
-        m.ld_a_mem(VIDEO_COLUNA);
-        m.ld_r_r(REG_B, REG_A);
-        for _ in 0..3 {
-            m.add_a_r(REG_A);
-        }
-        m.sub_r(REG_B); // grupo*7
-        m.add_a_imm(t as u8);
-        m.ld_r_r(REG_E, REG_A);
-        m.ld_r_imm(REG_D, 0);
-        m.ld_hl_imm(FAIXA_COLUNAS);
-        m.add_hl_de();
-        m.ld_r_r(REG_A, REG_HL); // coluna fonte
-        m.ld_r_r(REG_B, REG_A);
-        m.ld_a_mem(VIDEO_LINHA);
-        for _ in 0..5 {
-            m.add_a_r(REG_A);
-        }
-        m.add_a_r(REG_B);
-        m.ld_r_r(REG_E, REG_A);
-        m.ld_r_imm(REG_D, 0);
-        m.ld_hl_imm(FAIXA_CACHE);
+        m.ld_a_hl_mais(); // coluna fonte
+        m.push_hl();
+        m.push_de();
+        m.ld_r_r(REG_L, REG_A);
+        m.ld_r_imm(REG_H, 0);
         m.add_hl_de();
         m.ld_r_r(REG_A, REG_HL); // tile
+        m.pop_de();
+        m.pop_hl();
         m.ld_mem_a(FAIXA_ATRIBUTOS_RASCUNHO + t);
-    }
-    m.xor_r(REG_A);
-    m.ld_mem_a(VIDEO_TEMP); // linha de pixel
-    m.rotulo("faixa28_pixel");
-    for t in 0..7u16 {
-        m.ld_a_mem(FAIXA_ATRIBUTOS_RASCUNHO + t);
+        // Base CHR: $4000 + padrao*$1000 + tile*16, em
+        // FAIXA_ATRIBUTOS_RASCUNHO+16+2*t (lo, hi).
         m.ld_r_r(REG_B, REG_A);
         for _ in 0..4 {
             m.add_a_r(REG_A);
         }
-        m.ld_r_r(REG_C, REG_A);
-        m.ld_a_mem(VIDEO_TEMP);
-        m.or_r(REG_C);
-        m.ld_r_r(REG_L, REG_A);
+        m.ld_mem_a(FAIXA_ATRIBUTOS_RASCUNHO + 16 + 2 * t);
         m.ld_r_r(REG_A, REG_B);
         for _ in 0..4 {
             m.srl_r(REG_A);
         }
         m.add_a_imm(0x40);
-        m.ld_r_r(REG_C, REG_A);
+        m.ld_r_r(REG_B, REG_A);
         m.ld_a_mem(FAIXA_PADRAO);
-        m.add_a_r(REG_C);
+        m.add_a_r(REG_B);
+        m.ld_mem_a(FAIXA_ATRIBUTOS_RASCUNHO + 17 + 2 * t);
+    }
+    // Cache de grupo (etapa 10): se os 7 tiles fonte e o padrao
+    // CHR sao os mesmos da ultima renderizacao deste grupo, os
+    // 80 bytes de destino ja estao em FAIXA_TILES; pula o render
+    // inteiro do grupo. A linha continua pendente para o GDMA
+    // (transferencia barata), so o render de CPU some. O opaco
+    // roda depois sobre a linha e e idempotente.
+    // HL = FAIXA_GRUPO_CACHE + (linha*4 + grupo)*8 (banco 4 ativo).
+    m.ld_a_mem(VIDEO_LINHA);
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.add_a_r(REG_B);
+    for _ in 0..3 {
+        m.add_a_r(REG_A);
+    }
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.ld_hl_imm(FAIXA_GRUPO_CACHE);
+    m.add_hl_de();
+    m.ld_de_imm(FAIXA_ATRIBUTOS_RASCUNHO);
+    m.ld_r_imm(REG_B, 7);
+    m.rotulo("faixa28_cache_compara");
+    m.ld_a_de();
+    m.inc_de();
+    m.cp_r(REG_HL);
+    m.inc_hl();
+    m.jp_cond_rotulo(COND_NZ, "faixa28_cache_falhou");
+    m.dec_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "faixa28_cache_compara");
+    m.ld_a_mem(FAIXA_PADRAO);
+    m.cp_r(REG_HL);
+    m.jp_cond_rotulo(COND_NZ, "faixa28_cache_falhou");
+    // Acerto: destino avanca os 80 bytes do grupo e vai ao proximo.
+    m.ld_a_mem(VIDEO_DESTINO);
+    m.add_a_imm(80);
+    m.ld_mem_a(VIDEO_DESTINO);
+    m.jp_cond_rotulo(COND_NC, "faixa28_cache_pula_ok");
+    m.ld_a_mem(VIDEO_DESTINO + 1);
+    m.inc_r(REG_A);
+    m.ld_mem_a(VIDEO_DESTINO + 1);
+    m.rotulo("faixa28_cache_pula_ok");
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.inc_r(REG_A);
+    m.ld_mem_a(VIDEO_COLUNA);
+    m.cp_imm(4);
+    m.jp_cond_rotulo(COND_NZ, "faixa28_grupo");
+    m.ld_a_mem(VIDEO_LINHA);
+    m.inc_r(REG_A);
+    m.ld_mem_a(VIDEO_LINHA);
+    m.cp_imm(3);
+    m.jp_cond_rotulo(COND_NZ, "faixa28_linha");
+    m.jp_rotulo("faixa_render_fim");
+    m.rotulo("faixa28_cache_falhou");
+    // Marca o grupo como renderizado nesta chamada para o
+    // opaco (etapa 11); B/DE/HL sao recalculados logo abaixo.
+    m.ld_r_imm(REG_B, 1);
+    m.ld_a_mem(VIDEO_COLUNA); // grupo 0-3
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_Z, "faixa28_marca_testar");
+    m.rotulo("faixa28_marca_bit");
+    m.sla_r(REG_B);
+    m.dec_r(REG_A);
+    m.jp_cond_rotulo(COND_NZ, "faixa28_marca_bit");
+    m.rotulo("faixa28_marca_testar");
+    m.ld_a_mem(VIDEO_LINHA);
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.ld_hl_imm(FAIXA_GRUPOS_RENDERIZADOS);
+    m.add_hl_de();
+    m.ld_r_r(REG_A, REG_HL);
+    m.or_r(REG_B);
+    m.ld_r_r(REG_HL, REG_A);
+    // Falha: grava tiles+padrao no cache do grupo e renderiza.
+    m.ld_a_mem(VIDEO_LINHA);
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(VIDEO_COLUNA);
+    m.add_a_r(REG_B);
+    for _ in 0..3 {
+        m.add_a_r(REG_A);
+    }
+    m.ld_r_r(REG_E, REG_A);
+    m.ld_r_imm(REG_D, 0);
+    m.ld_hl_imm(FAIXA_GRUPO_CACHE);
+    m.add_hl_de();
+    m.ld_de_imm(FAIXA_ATRIBUTOS_RASCUNHO);
+    m.ld_r_imm(REG_B, 7);
+    m.rotulo("faixa28_cache_grava");
+    m.ld_a_de();
+    m.inc_de();
+    m.ld_hl_mais_a();
+    m.dec_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "faixa28_cache_grava");
+    m.ld_a_mem(FAIXA_PADRAO);
+    m.ld_r_r(REG_HL, REG_A);
+    m.xor_r(REG_A);
+    m.ld_mem_a(VIDEO_TEMP); // linha de pixel
+    m.rotulo("faixa28_pixel");
+    // Linha de pixel em C (etapa 11): a coleta dos 7 tiles nao
+    // relê VIDEO_TEMP nem usa B como rascunho a cada tile.
+    m.ld_a_mem(VIDEO_TEMP);
+    m.ld_r_r(REG_C, REG_A);
+    for t in 0..7u16 {
+        m.ld_a_mem(FAIXA_ATRIBUTOS_RASCUNHO + 16 + 2 * t);
+        m.or_r(REG_C);
+        m.ld_r_r(REG_L, REG_A);
+        m.ld_a_mem(FAIXA_ATRIBUTOS_RASCUNHO + 17 + 2 * t);
         m.ld_r_r(REG_H, REG_A);
         m.ld_r_r(REG_A, REG_HL);
         m.ld_r_r(REG_E, REG_A);
@@ -4483,16 +6230,17 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.pop_hl();
     m.ret();
 
+    }
     // faixa_linha_fonte: A = linha fonte da VIDEO_LINHA (0-2).
     // HUD: 3,4,5. Logo: 9,10,11 (respiro + logo); Konami,
     // copyright e menu vem do BG recomposto ao redor da faixa
     // (WY=16, origem Y=4, SCY=40 abaixo da faixa).
     m.rotulo("faixa_linha_fonte");
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.jp_cond_rotulo(COND_NZ, "faixa_linha_fonte_normal");
     m.ld_a_mem(VIDEO_LINHA);
-    m.add_a_imm(9);
+    m.add_a_imm(config.logo_linha);
     m.ret();
     m.rotulo("faixa_linha_fonte_normal");
     m.ld_r_r(REG_B, REG_A);
@@ -4612,16 +6360,14 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.ld_r_r(REG_A, REG_C);
     m.and_imm(0x07);
     m.ld_r_r(REG_C, REG_A);
-    m.ld_r_imm(REG_A, 1);
     m.rotulo("faixa_compara_bitmap");
-    m.ld_r_r(REG_D, REG_A);
-    m.ld_r_r(REG_A, REG_C);
-    m.or_r(REG_A);
-    m.ld_r_r(REG_A, REG_D);
-    m.jp_cond_rotulo(COND_Z, "faixa_compara_bitmap_pronto");
-    m.add_a_r(REG_A);
-    m.dec_r(REG_C);
-    m.jp_rotulo("faixa_compara_bitmap");
+    m.ld_r_r(REG_E, REG_C);
+    m.ld_r_imm(REG_D, 0);
+    m.push_hl();
+    m.ld_hl_rotulo("mascara_bit");
+    m.add_hl_de();
+    m.ld_r_r(REG_A, REG_HL);
+    m.pop_hl();
     m.rotulo("faixa_compara_bitmap_pronto");
     m.and_r(REG_HL);
     m.jp_cond_rotulo(COND_Z, "faixa_compara_layout_ok");
@@ -4702,7 +6448,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
         m.ld_mem_a(VIDEO_X0);
     }
     m.rotulo("hud_x0_pronto");
-    m.ld_r_imm(REG_A, 3);
+    m.ld_r_imm(REG_A, config.hud_linha);
     m.ld_mem_a(VIDEO_Y0);
     if config.espelhamento != Espelhamento::Vertical {
         m.ld_a_mem(PPU_CTRL);
@@ -4917,7 +6663,7 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.or_r(REG_A);
     m.jp_cond_rotulo(COND_Z, "rolagem_imediata_aplica");
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
+    m.cp_imm(config.logo_linha);
     m.ret_cond(COND_Z); // faixa de logo: BG parado em SCX=SCY=0
     // Faixa de HUD (etapa 5): base zero por definicao (janela
     // travada na origem da decisao); o split desejado abaixo da
@@ -5171,97 +6917,226 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // ultimos sem olhar perdia o pinguim e a foca do Antarctic, que
     // moram nos indices 39-63, enquanto os primeiros sao marcadores
     // fora do corte (sprite 0 do split, nuvens atras do ceu).
+    // oam_assinatura_atual: A = modo | (ctrl & 0x28); destroi B.
+    m.rotulo("oam_assinatura_atual");
+    m.ld_a_mem(HUD_ATIVO);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_Z, "oam_assinatura_sem_faixa");
+    m.ld_a_mem(FAIXA_LINHA);
+    m.cp_imm(config.logo_linha);
+    m.ld_r_imm(REG_A, 1);
+    m.jp_cond_rotulo(COND_Z, "oam_assinatura_ctrl");
+    m.ld_r_imm(REG_A, 2);
+    m.jp_rotulo("oam_assinatura_ctrl");
+    m.rotulo("oam_assinatura_sem_faixa");
+    // Modo 3: cena estatica sem faixa e sem rolagem, corte Y
+    // centrado (48 px) em vez dos 80 px da cena rolando; a
+    // assinatura separa os dois para o sprite acompanhar o BG
+    // na troca de cena (etapa 15, mapa ANTARCTICA).
+    m.ld_a_mem(ROLAGEM_X);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(ROLAGEM_Y);
+    m.or_r(REG_B);
+    m.ld_r_imm(REG_A, 3);
+    m.jp_cond_rotulo(COND_Z, "oam_assinatura_ctrl");
+    m.xor_r(REG_A);
+    m.rotulo("oam_assinatura_ctrl");
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(PPU_CTRL);
+    m.and_imm(0x28);
+    m.or_r(REG_B);
+    m.ret();
+
     m.rotulo("aplicar_oam");
+    // Assinatura amostrada no inicio: se a ISR trocar a faixa no
+    // meio da conversao, o buffer sai no modo antigo e a
+    // assinatura antiga faz o proximo aplicar_video reconverter.
+    m.call_rotulo("oam_assinatura_atual");
+    m.ld_mem_a(OAM_ASSINATURA);
     m.ld_hl_imm(OAM_NES);
     m.ld_de_imm(OAM_BUFFER_GBC);
     m.ld_r_imm(REG_B, 64);
-    // Banco/modo decididos uma vez: 8x8 usa o ctrl bit3 como banco
-    // VRAM; 8x16 usa o bit0 do tile de cada sprite.
+    // Etapa 11: modo decidido uma vez e um unico laco
+    // parametrizado (titulo/HUD/sem HUD x 8x8/8x16). As seis
+    // variantes especializadas da etapa 7 nao cabiam mais no
+    // banco 0 com a faixa e a OAM incremental; a conversao agora
+    // e pulada quando a OAM nao muda, entao o custo extra de ler
+    // os parametros por sprite so aparece quando ela muda. Os
+    // limiares combinam o corte padrao com o descarte sob a faixa:
+    // - titulo (faixa linha 9): Y em [96,240), deslocamento -55
+    //   (cursor do menu acompanha a janela do titulo);
+    // - HUD partida: Y em [96,223) em 8x8, [88,223) em 8x16
+    //   (inteiramente sob a faixa de 24 px descarta), -63;
+    // - sem HUD rolando: Y em [72,223), -63; sem HUD estatica
+    //   (corte centrado, etapa 15): Y em [40,223), -31.
+    // X em [41,208), -40, nas tres. Ordem e teto de 40 iguais.
     m.ld_a_mem(PPU_CTRL);
     m.bit_r(5, REG_A);
     m.jp_cond_rotulo(COND_NZ, "oam_modo_8x16");
-    m.xor_r(REG_A);
-    m.ld_mem_a(OAM_8X16);
-    m.ld_a_mem(PPU_CTRL);
     m.and_imm(0x08);
-    m.ld_mem_a(OAM_BANCO);
-    m.jp_rotulo("oam_sprite");
-    m.rotulo("oam_modo_8x16");
-    m.ld_r_imm(REG_A, 1);
-    m.ld_mem_a(OAM_8X16);
+    m.ld_mem_a(OAM_BANCO); // banco VRAM do 8x8 (ctrl bit3)
     m.xor_r(REG_A);
-    m.ld_mem_a(OAM_BANCO);
-    m.rotulo("oam_sprite");
-    // 40 mantidos = DE chegou ao fim do buffer; sem contador em
-    // memoria lido/incrementado a cada sprite.
-    m.ld_r_r(REG_A, REG_E);
-    m.cp_imm((OAM_BUFFER_GBC & 0xff) as u8 + 160);
-    m.jp_cond_rotulo(COND_NC, "oam_pronto");
-    m.ld_a_hl_mais(); // Y do NES
-    // Etapa 6: faixa do logo (origem Y=4) enxerga sprites mais
-    // acima (cursor do menu) e o deslocamento muda abaixo.
-    m.ld_r_r(REG_C, REG_A);
+    m.ld_mem_a(OAM_8X16);
+    m.jp_rotulo("oam_parametros");
+    m.rotulo("oam_modo_8x16");
+    m.ld_r_imm(REG_A, 0x20);
+    m.ld_mem_a(OAM_8X16);
+    m.rotulo("oam_parametros");
+    m.ld_r_imm(REG_A, 223);
+    m.ld_mem_a(OAM_Y_MAX);
+    m.ld_r_imm(REG_A, 63);
+    m.ld_mem_a(OAM_DESLOCAMENTO_Y);
     m.ld_a_mem(HUD_ATIVO);
     m.or_r(REG_A);
-    m.jp_cond_rotulo(COND_Z, "oam_corte_padrao");
+    m.jp_cond_rotulo(COND_Z, "oam_sem_hud");
     m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
-    m.jp_cond_rotulo(COND_NZ, "oam_corte_padrao");
-    m.ld_r_r(REG_A, REG_C);
-    m.cp_imm(96);
-    m.jp_cond_rotulo(COND_C, "oam_fora"); // sob a faixa do titulo ou acima
-    m.cp_imm(240);
-    m.jp_cond_rotulo(COND_NC, "oam_fora"); // abaixo da tela do titulo
-    m.jp_rotulo("oam_sobre_faixa_ok");
-    m.rotulo("oam_corte_padrao");
-    m.ld_r_r(REG_A, REG_C);
-    m.cp_imm(72);
-    m.jp_cond_rotulo(COND_C, "oam_fora"); // acima do corte (topo Y+1 < 80+1)
-    m.cp_imm(223);
-    m.jp_cond_rotulo(COND_NC, "oam_fora"); // abaixo do corte ou escondido
-    // Inteiramente sob a faixa de 24 px (topo na tela = Y-79,
-    // altura 8/16): descarta e libera a vaga dos 40 (etapa 5).
-    // Y <= 95 (8x8) ou Y <= 87 (8x16) fica todo sob a faixa.
-    m.ld_r_r(REG_C, REG_A);
-    m.ld_a_mem(HUD_ATIVO);
-    m.or_r(REG_A);
-    m.ld_r_r(REG_A, REG_C);
-    m.jp_cond_rotulo(COND_Z, "oam_sobre_faixa_ok");
-    m.ld_r_r(REG_C, REG_A);
+    m.cp_imm(config.logo_linha);
+    m.jp_cond_rotulo(COND_Z, "oam_titulo");
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo
+        && config.texto_sprite_quantidade > 0
+    {
+        m.ld_a_mem(OAM_BANCO);
+        m.or_imm(0x01);
+        m.ld_mem_a(OAM_BANCO);
+    }
     m.ld_a_mem(OAM_8X16);
-    m.or_r(REG_A);
-    m.ld_r_r(REG_A, REG_C);
-    m.jp_cond_rotulo(COND_NZ, "oam_faixa_8x16");
-    m.cp_imm(96);
-    m.jp_cond_rotulo(COND_C, "oam_fora");
-    m.jp_rotulo("oam_sobre_faixa_ok");
-    m.rotulo("oam_faixa_8x16");
-    m.cp_imm(88);
-    m.jp_cond_rotulo(COND_C, "oam_fora");
-    m.rotulo("oam_sobre_faixa_ok");
-    // Deslocamento Y pela origem da janela: padrao/HUD y0=10
-    // (Y+17-80); titulo y0=4 com SCY=40 abaixo da faixa
-    // (Y+17-32-40), para o cursor acompanhar o menu.
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.and_imm(0x20);
+    } else {
+        m.or_r(REG_A);
+    }
+    m.jp_cond_rotulo(COND_NZ, "oam_hud_8x16");
+    m.ld_r_imm(REG_A, 96);
+    m.jp_rotulo("oam_y_min_pronto");
+    m.rotulo("oam_hud_8x16");
+    m.ld_r_imm(REG_A, 88);
+    m.jp_rotulo("oam_y_min_pronto");
+    m.rotulo("oam_sem_hud");
+    // Cena estatica (corte centrado de 48 px): deslocamento e
+    // limiar sobem 32 px junto com o BG (etapa 15).
+    m.ld_a_mem(ROLAGEM_X);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(ROLAGEM_Y);
+    m.or_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "oam_sem_hud_rolando");
+    m.ld_r_imm(REG_A, 31); // 63 - 32
+    m.ld_mem_a(OAM_DESLOCAMENTO_Y);
+    m.ld_r_imm(REG_A, 40); // 72 - 32
+    m.jp_rotulo("oam_y_min_pronto");
+    m.rotulo("oam_sem_hud_rolando");
+    m.ld_r_imm(REG_A, 72);
+    m.jp_rotulo("oam_y_min_pronto");
+    m.rotulo("oam_titulo");
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.ld_a_mem(OAM_8X16);
+        m.or_imm(0x01);
+        m.ld_mem_a(OAM_8X16);
+    }
+    m.ld_r_imm(REG_A, 240);
+    m.ld_mem_a(OAM_Y_MAX);
+    m.ld_r_imm(REG_A, 55);
+    m.ld_mem_a(OAM_DESLOCAMENTO_Y);
+    m.ld_r_imm(REG_A, 96);
+    m.rotulo("oam_y_min_pronto");
+    m.ld_mem_a(OAM_Y_MIN);
+    m.rotulo("oam_laco");
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo
+        && config.texto_sprite_quantidade > 0
+    {
+        // Texto em sprite do HUD (etapa 12, ex. "km"): mantido e
+        // reposicionado para o destino do campo refluido, com a
+        // paleta de sprite original. Os demais sprites sob a faixa
+        // continuam descartados pelo corte de Y abaixo.
+        m.ld_a_mem(OAM_BANCO);
+        m.and_imm(0x01);
+        m.jp_cond_rotulo(COND_Z, "oam_laco_normal");
+        m.ld_r_r(REG_A, REG_HL); // Y do NES
+        m.cp_imm(config.hud_linha * 8);
+        m.jp_cond_rotulo(COND_C, "oam_laco_normal");
+        m.cp_imm((config.hud_linha + 3) * 8);
+        m.jp_cond_rotulo(COND_NC, "oam_laco_normal");
+        m.inc_hl();
+        m.ld_r_r(REG_A, REG_HL); // tile
+        m.dec_hl();
+        for indice in 0..config.texto_sprite_quantidade as usize {
+            let tile = config.texto_sprite_tiles[indice];
+            let (destino_x, destino_y) = config.texto_sprite_destinos[indice];
+            m.cp_imm(tile);
+            m.jp_cond_rotulo(COND_NZ, &format!("oam_texto_sprite_nao{indice}"));
+            m.ld_r_imm(REG_A, destino_y + 16);
+            m.ld_de_a();
+            m.inc_de();
+            m.ld_r_imm(REG_A, destino_x + 8);
+            m.ld_de_a();
+            m.inc_de();
+            m.ld_r_imm(REG_A, tile);
+            m.ld_de_a();
+            m.inc_de();
+            m.ld_r_imm(REG_A, config.texto_sprite_atributo);
+            m.ld_de_a();
+            m.inc_de();
+            m.ld_r_r(REG_A, REG_L);
+            m.add_a_imm(4);
+            m.ld_r_r(REG_L, REG_A);
+            m.ld_r_r(REG_A, REG_E);
+            m.cp_imm((OAM_BUFFER_GBC & 0xff) as u8 + 160);
+            m.jp_cond_rotulo(COND_NC, "oam_pronto");
+            m.jp_rotulo("oam_proximo");
+            m.rotulo(&format!("oam_texto_sprite_nao{indice}"));
+            m.inc_hl();
+            m.ld_r_r(REG_A, REG_HL);
+            m.dec_hl();
+        }
+        m.rotulo("oam_laco_normal");
+    }
+    m.ld_a_hl_mais(); // Y do NES
     m.ld_r_r(REG_C, REG_A);
-    m.ld_a_mem(HUD_ATIVO);
-    m.or_r(REG_A);
-    m.jp_cond_rotulo(COND_Z, "oam_y_padrao");
-    m.ld_a_mem(FAIXA_LINHA);
-    m.cp_imm(9);
-    m.jp_cond_rotulo(COND_NZ, "oam_y_padrao");
-    m.ld_r_r(REG_A, REG_C);
-    m.sub_imm(55); // Y NES + 17 - 72
-    m.jp_rotulo("oam_y_pronto");
-    m.rotulo("oam_y_padrao");
-    m.ld_r_r(REG_A, REG_C);
-    m.sub_imm(63); // Y NES (topo-1) + 17 - 80
-    m.rotulo("oam_y_pronto");
+    // Rejeita Y < Y_MIN: com A=Y_MIN e C=Y, CP C da carry se
+    // Y_MIN<Y e zero se iguais; fora e o restante (sem carry e
+    // sem zero).
+    m.ld_a_mem(OAM_Y_MIN);
+    m.cp_r(REG_C);
+    m.jp_cond_rotulo(COND_C, "oam_y_min_ok");
+    m.jp_cond_rotulo(COND_Z, "oam_y_min_ok");
+    m.jp_rotulo("oam_fora");
+    m.rotulo("oam_y_min_ok");
+    // Rejeita Y >= Y_MAX: com A=Y_MAX e C=Y, aceita so sem carry
+    // e sem zero (Y_MAX>Y).
+    m.ld_a_mem(OAM_Y_MAX);
+    m.cp_r(REG_C);
+    m.jp_cond_rotulo(COND_C, "oam_fora");
+    m.jp_cond_rotulo(COND_Z, "oam_fora");
+    // Y - deslocamento = Y + (-deslocamento).
+    m.ld_a_mem(OAM_DESLOCAMENTO_Y);
+    m.cpl();
+    m.inc_r(REG_A);
+    m.add_a_r(REG_C);
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        // Logo refluido ocupa uma linha a mais: sprites do titulo
+        // abaixo da faixa descem 8 px junto com o BG (copyright e
+        // menu alinham de novo; nada vaza sobre o logo).
+        m.ld_r_r(REG_C, REG_A);
+        m.ld_a_mem(OAM_8X16);
+        m.and_imm(0x01);
+        m.jp_cond_rotulo(COND_Z, "oam_y_pronto");
+        m.ld_r_r(REG_A, REG_C);
+        m.cp_imm(48); // tela 32: vazamento sobre o logo
+        m.jp_cond_rotulo(COND_C, "oam_y_pronto");
+        m.cp_imm(56); // tela 40: copyright
+        m.jp_cond_rotulo(COND_C, "oam_fora");
+        m.cp_imm(72); // menu nao desloca (STAT sobe o BG)
+        m.jp_cond_rotulo(COND_NC, "oam_y_pronto");
+        m.add_a_imm(8);
+        m.ld_r_r(REG_C, REG_A);
+        m.rotulo("oam_y_pronto");
+        m.ld_r_r(REG_A, REG_C);
+    }
     m.ld_de_a();
     m.inc_de();
     m.ld_a_hl_mais(); // tile
-    m.ld_mem_a(VIDEO_TEMP2);
+    m.ld_r_r(REG_C, REG_A);
     m.ld_a_hl_mais(); // atributos NES
-    m.ld_mem_a(TEMP3);
+    m.ldh_imm_a((TEMP3 & 0xff) as u8);
     m.ld_a_hl_mais(); // X
     m.cp_imm(41);
     m.jp_cond_rotulo(COND_C, "oam_proximo_dec"); // esquerda do corte
@@ -5270,47 +7145,83 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     m.sub_imm(40); // X NES + 8 - 48
     m.ld_de_a();
     m.inc_de();
-    // Tile: em 8x16 o par (bit0 vira banco) e o GBC le o impar
-    // embaixo; em 8x8 o tile vai como esta.
     m.ld_a_mem(OAM_8X16);
-    m.or_r(REG_A);
-    m.jp_cond_rotulo(COND_Z, "oam_tile_pronto");
-    m.ld_a_mem(VIDEO_TEMP2);
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.and_imm(0x20);
+    } else {
+        m.or_r(REG_A);
+    }
+    m.jp_cond_rotulo(COND_Z, "oam_tile_8x8");
+    // Par 8x16: bit0 do tile vira banco, tile par no GBC.
+    m.ld_r_r(REG_A, REG_C);
     m.and_imm(0x01);
     m.add_a_r(REG_A);
     m.add_a_r(REG_A);
     m.add_a_r(REG_A);
-    m.ld_mem_a(OAM_BANCO);
-    m.ld_a_mem(VIDEO_TEMP2);
+    m.ld_mem_a(VIDEO_TEMP2); // banco deste sprite
+    m.ld_r_r(REG_A, REG_C);
     m.and_imm(0xfe);
-    m.ld_mem_a(VIDEO_TEMP2);
+    m.jp_rotulo("oam_tile_pronto");
+    m.rotulo("oam_tile_8x8");
+    m.ld_r_r(REG_A, REG_C);
     m.rotulo("oam_tile_pronto");
-    m.ld_a_mem(VIDEO_TEMP2);
-    m.ld_de_a();
+    m.ld_de_a(); // tile
     m.inc_de();
-    // Atributo GBC pela tabela (paleta/flips/prioridade) + banco.
-    m.push_hl();
-    m.ld_a_mem(TEMP3);
-    m.ld_r_r(REG_L, REG_A);
-    m.ld_r_imm_alto_rotulo(REG_H, "tabela_atributo_sprite");
-    m.ld_r_r(REG_A, REG_HL);
-    m.pop_hl();
+    // Atributo GBC inline: paleta bits0-1, flip X bit6->5,
+    // flip Y bit7->6, prioridade bit5->7 (TEMP3 = atributo NES).
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.and_imm(0x03);
     m.ld_r_r(REG_C, REG_A);
-    m.ld_a_mem(OAM_BANCO);
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.and_imm(0x40);
+    m.rrca();
     m.or_r(REG_C);
-    m.ld_de_a();
+    m.ld_r_r(REG_C, REG_A);
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.and_imm(0x80);
+    m.rrca();
+    m.or_r(REG_C);
+    m.ld_r_r(REG_C, REG_A);
+    m.ldh_a_imm((TEMP3 & 0xff) as u8);
+    m.and_imm(0x20);
+    m.add_a_r(REG_A);
+    m.add_a_r(REG_A);
+    m.or_r(REG_C);
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_a_mem(OAM_8X16);
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.and_imm(0x20);
+    } else {
+        m.or_r(REG_A);
+    }
+    m.jp_cond_rotulo(COND_Z, "oam_banco_8x8");
+    m.ld_a_mem(VIDEO_TEMP2);
+    m.jp_rotulo("oam_banco_pronto");
+    m.rotulo("oam_banco_8x8");
+    m.ld_a_mem(OAM_BANCO);
+    if config.apresentacao == ModoApresentacaoRuntime::Refluxo {
+        m.and_imm(0xf8);
+    }
+    m.rotulo("oam_banco_pronto");
+    m.or_r(REG_C);
+    m.ld_de_a(); // atributo
     m.inc_de();
-    m.jp_rotulo("oam_proximo");
+    // 40 mantidos = buffer cheio; para de varrer.
+    m.ld_r_r(REG_A, REG_E);
+    m.cp_imm((OAM_BUFFER_GBC & 0xff) as u8 + 160);
+    m.jp_cond_rotulo(COND_NC, "oam_pronto");
+    m.rotulo("oam_proximo");
+    m.dec_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "oam_laco");
+    m.jp_rotulo("oam_preenche");
     m.rotulo("oam_proximo_dec");
     m.dec_de(); // desfaz o Y especulativo
     m.jp_rotulo("oam_proximo");
     m.rotulo("oam_fora");
-    m.inc_hl();
-    m.inc_hl();
-    m.inc_hl();
-    m.rotulo("oam_proximo");
-    m.dec_r(REG_B);
-    m.jp_cond_rotulo(COND_NZ, "oam_sprite");
+    m.ld_r_r(REG_A, REG_L);
+    m.add_a_imm(3); // pula tile/atributos/X (buffer nao cruza pagina)
+    m.ld_r_r(REG_L, REG_A);
+    m.jp_rotulo("oam_proximo");
     m.rotulo("oam_preenche");
     // Completa os 40 slots com sprites escondidos (Y=0).
     m.ld_r_r(REG_A, REG_E);
@@ -5327,8 +7238,272 @@ fn montar_video(m: &mut Montador, config: ConfigRuntime) {
     // junto com o resto da apresentacao assincrona.
     m.ret();
 
+    montar_refluxo(m, config);
     montar_copiar_janela(m, config);
 }
+
+// Construtor do refluxo (etapa 12): mapa da Window direto para os
+// tiles CHR originais (sem sinal, banco VRAM pela pattern table),
+// campos indivisiveis nas posicoes decididas no PC. So mapa e
+// atributos transferem (128+128 bytes); nenhum tile e renderizado
+// nem comprimido, entao o contador nao adia sob backlog e o VBlank
+// sobra para a janela do cenario (buracos aparecem na hora).
+fn montar_refluxo(m: &mut Montador, config: ConfigRuntime) {
+    if config.apresentacao != ModoApresentacaoRuntime::Refluxo {
+        return;
+    }
+    // refluxo_contador_direto: sob backlog, copia so os campos da
+    // linha do contador (linha relativa 1) da sombra para o mapa
+    // destino, sem comparar/cache/construir tudo. O cache fica
+    // velho de proposito: a proxima preparacao completa compara,
+    // detecta e reconstrói igual. Contador em <= 2 VBlanks.
+    m.rotulo("refluxo_contador_direto");
+    m.ld_a_mem(HUD_ATIVO);
+    m.or_r(REG_A);
+    m.ret_cond(COND_Z);
+    m.ld_a_mem(FAIXA_PENDENTE);
+    m.bit_r(4, REG_A);
+    m.ret_cond(COND_Z); // mapa ainda nao escrito: completo cuida
+    {
+        let mut mascara_destino = 0u8;
+        for (indice, campo) in config
+            .hud_campos
+            .iter()
+            .take(config.hud_campos_quantidade as usize)
+            .enumerate()
+        {
+            if campo.linha_relativa != 1 {
+                continue;
+            }
+            mascara_destino |= 1 << campo.destino_linha;
+            let fonte = (config.hud_linha as u16 + 1) * 32 + campo.coluna as u16;
+            m.ld_r_imm(REG_A, BANCO_WRAM_VIDEO);
+            m.ldh_imm_a(0x70);
+            m.ld_a_mem(FAIXA_FISICA);
+            m.add_a_r(REG_A);
+            m.add_a_r(REG_A);
+            m.add_a_imm(0xd0 + (fonte >> 8) as u8);
+            m.ld_r_r(REG_H, REG_A);
+            m.ld_r_imm(REG_L, (fonte & 0xff) as u8);
+            m.ld_de_imm(FAIXA_ATRIBUTOS_RASCUNHO);
+            m.ld_r_imm(REG_B, campo.largura);
+            let rotulo = format!("refluxo_contador_le{indice}");
+            m.rotulo(&rotulo);
+            m.ld_a_hl_mais();
+            m.ld_de_a();
+            m.inc_de();
+            m.dec_r(REG_B);
+            m.jp_cond_rotulo(COND_NZ, &rotulo);
+            m.ld_r_imm(REG_A, 1);
+            m.ldh_imm_a(0x70);
+            m.ld_hl_imm(FAIXA_ATRIBUTOS_RASCUNHO);
+            m.ld_de_imm(
+                HUD_BUFFER
+                    + campo.destino_linha as u16 * 32
+                    + campo.destino_coluna as u16,
+            );
+            m.ld_r_imm(REG_B, campo.largura);
+            let rotulo = format!("refluxo_contador_escreve{indice}");
+            m.rotulo(&rotulo);
+            m.ld_a_hl_mais();
+            m.ld_de_a();
+            m.inc_de();
+            m.dec_r(REG_B);
+            m.jp_cond_rotulo(COND_NZ, &rotulo);
+        }
+        if mascara_destino != 0 {
+            m.ld_a_mem(FAIXA_PENDENTE);
+            m.or_imm(mascara_destino);
+            m.ld_mem_a(FAIXA_PENDENTE);
+        }
+    }
+    m.ret();
+    m.rotulo("refluxo_construir");
+    // Construtor especializado no PC: campos sao constantes da
+    // conversao, entao o runtime nao interpreta tabela nem calcula
+    // offsets por celula. Completo na retrava/troca de sabor;
+    // senao so campos das linhas fonte sujas reconstroem.
+    m.ld_a_mem(FAIXA_PENDENTE);
+    m.bit_r(4, REG_A);
+    m.jp_cond_rotulo(COND_Z, "refluxo_completo");
+    m.ld_a_mem(FAIXA_LINHA_SUJA);
+    m.cp_imm(7);
+    m.jp_cond_rotulo(COND_Z, "refluxo_completo");
+    m.xor_r(REG_A);
+    m.ld_mem_a(FAIXA_RASCUNHO + 15); // completo = 0
+    m.ld_mem_a(FAIXA_RASCUNHO + 13); // linhas destino
+    m.ld_a_mem(FAIXA_PENDENTE);
+    m.bit_r(3, REG_A);
+    m.ld_r_imm(REG_A, 0);
+    m.jp_cond_rotulo(COND_Z, "refluxo_attrs_flag");
+    m.inc_r(REG_A);
+    m.rotulo("refluxo_attrs_flag");
+    m.ld_mem_a(FAIXA_RASCUNHO + 14); // atributos fonte mudaram
+    m.jp_rotulo("refluxo_sabor");
+    m.rotulo("refluxo_completo");
+    m.ld_r_imm(REG_A, 1);
+    m.ld_mem_a(FAIXA_RASCUNHO + 15);
+    m.ld_mem_a(FAIXA_RASCUNHO + 14);
+    m.ld_r_imm(REG_A, 0x0f);
+    m.ld_mem_a(FAIXA_RASCUNHO + 13);
+    m.ld_hl_imm(HUD_BUFFER);
+    m.ld_r_imm(REG_B, 128);
+    m.ld_r_imm(REG_A, config.tile_vazio);
+    m.rotulo("refluxo_limpa_mapa");
+    m.ld_hl_mais_a();
+    m.dec_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "refluxo_limpa_mapa");
+    m.ld_a_mem(FAIXA_RESPIRO_PALETA);
+    m.cp_imm(0xff);
+    m.jp_cond_rotulo(COND_NZ, "refluxo_respiro_paleta_ok");
+    m.xor_r(REG_A);
+    m.rotulo("refluxo_respiro_paleta_ok");
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_a_mem(FAIXA_PADRAO);
+    m.rrca();
+    m.or_r(REG_C);
+    m.or_imm(0x80);
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_hl_imm(FAIXA_ATRIBUTOS_RASCUNHO);
+    m.ld_r_imm(REG_B, 80);
+    m.rotulo("refluxo_limpa_attrs");
+    m.ld_r_r(REG_A, REG_C);
+    m.ld_hl_mais_a();
+    m.dec_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "refluxo_limpa_attrs");
+    m.rotulo("refluxo_sabor");
+    m.ld_a_mem(FAIXA_LINHA);
+    m.cp_imm(config.logo_linha);
+    m.jp_cond_rotulo(COND_Z, "refluxo_campos_logo_faz");
+    for (sabor, campos, quantidade, linha_base) in [
+        ("hud", &config.hud_campos, config.hud_campos_quantidade, config.hud_linha),
+        ("logo", &config.logo_campos, config.logo_campos_quantidade, config.logo_linha),
+    ] {
+        if sabor == "logo" {
+            m.rotulo("refluxo_campos_logo_faz");
+        }
+        for (indice, campo) in campos.iter().take(quantidade as usize).enumerate() {
+            let fim = format!("refluxo_{sabor}_campo{indice}_fim");
+            m.ld_a_mem(FAIXA_RASCUNHO + 15);
+            m.or_r(REG_A);
+            m.jp_cond_rotulo(COND_NZ, &format!("refluxo_{sabor}_campo{indice}_faz"));
+            m.ld_a_mem(FAIXA_LINHA_SUJA);
+            let mascara = (1u8 << campo.linha_relativa)
+                | if campo.altura == 2 { 1u8 << (campo.linha_relativa + 1) } else { 0 };
+            m.and_imm(mascara);
+            m.jp_cond_rotulo(COND_Z, &fim);
+            m.rotulo(&format!("refluxo_{sabor}_campo{indice}_faz"));
+            // Marca linhas destino.
+            let mascara_destino = (1u8 << campo.destino_linha)
+                | if campo.altura == 2 { 1u8 << (campo.destino_linha + 1) } else { 0 };
+            m.ld_a_mem(FAIXA_RASCUNHO + 13);
+            m.or_imm(mascara_destino);
+            m.ld_mem_a(FAIXA_RASCUNHO + 13);
+            for altura in 0..campo.altura {
+                let fonte = FAIXA_CACHE
+                    + (campo.linha_relativa as u16 + altura as u16) * 32
+                    + campo.coluna as u16;
+                let destino = HUD_BUFFER
+                    + (campo.destino_linha as u16 + altura as u16) * 32
+                    + campo.destino_coluna as u16;
+                m.ld_hl_imm(fonte);
+                m.ld_de_imm(destino);
+                m.ld_r_imm(REG_B, campo.largura);
+                let rotulo_tiles = format!("refluxo_{sabor}_campo{indice}_tiles{altura}");
+                m.rotulo(&rotulo_tiles);
+                m.ld_a_hl_mais();
+                m.ld_de_a();
+                m.inc_de();
+                m.dec_r(REG_B);
+                m.jp_cond_rotulo(COND_NZ, &rotulo_tiles);
+                // Atributos: so completo ou atributo fonte mudou.
+                m.ld_a_mem(FAIXA_RASCUNHO + 14);
+                m.or_r(REG_A);
+                m.jp_cond_rotulo(
+                    COND_Z,
+                    &format!("refluxo_{sabor}_campo{indice}_attr{altura}_fim"),
+                );
+                m.ld_hl_imm(
+                    FAIXA_ATRIBUTOS_RASCUNHO
+                        + (campo.destino_linha as u16 + altura as u16) * 20
+                        + campo.destino_coluna as u16,
+                );
+                let mut ultimo_attr: Option<(u16, u8)> = None;
+                for i in 0..campo.largura {
+                    let coluna_fonte = campo.coluna + i;
+                    let attr_fonte = FAIXA_CACHE
+                        + 96
+                        + (campo.linha_relativa as u16 + altura as u16) * 8
+                        + (coluna_fonte / 4) as u16;
+                    let deslocamento = (((linha_base + campo.linha_relativa + altura) & 2) << 1)
+                        | (coluna_fonte & 2);
+                    if ultimo_attr != Some((attr_fonte, deslocamento)) {
+                        m.ld_a_mem(attr_fonte);
+                        for _ in 0..deslocamento {
+                            m.srl_r(REG_A);
+                        }
+                        m.and_imm(0x03);
+                        m.ld_r_r(REG_C, REG_A);
+                        m.ld_a_mem(FAIXA_PADRAO);
+                        m.rrca();
+                        m.or_r(REG_C);
+                        m.or_imm(0x80);
+                        m.ld_r_r(REG_C, REG_A);
+                        ultimo_attr = Some((attr_fonte, deslocamento));
+                    }
+                    m.ld_r_r(REG_A, REG_C);
+                    m.ld_hl_mais_a();
+                }
+                m.rotulo(&format!("refluxo_{sabor}_campo{indice}_attr{altura}_fim"));
+            }
+            m.rotulo(&fim);
+        }
+        m.jp_rotulo("refluxo_attrs_copia");
+    }
+    m.rotulo("refluxo_attrs_copia");
+    m.ld_a_mem(FAIXA_RASCUNHO + 14);
+    m.or_r(REG_A);
+    m.jp_cond_rotulo(COND_Z, "refluxo_pendente_marca");
+    m.ld_r_imm(REG_A, BANCO_WRAM_ATRIBUTOS);
+    m.ldh_imm_a(0x70);
+    for linha in 0..4u16 {
+        m.ld_a_mem(FAIXA_RASCUNHO + 13);
+        m.bit_r(linha as u8, REG_A);
+        m.jp_cond_rotulo(COND_Z, &format!("refluxo_attrs_sem_linha{linha}"));
+        m.ld_hl_imm(FAIXA_ATRIBUTOS_RASCUNHO + linha * 20);
+        m.ld_de_imm(HUD_ATRIBUTOS + linha * 32);
+        m.ld_r_imm(REG_B, 20);
+        let rotulo_attrs = format!("refluxo_attrs_copia_linha{linha}");
+        m.rotulo(&rotulo_attrs);
+        m.ld_a_hl_mais();
+        m.ld_de_a();
+        m.inc_de();
+        m.dec_r(REG_B);
+        m.jp_cond_rotulo(COND_NZ, &rotulo_attrs);
+        m.rotulo(&format!("refluxo_attrs_sem_linha{linha}"));
+    }
+    m.rotulo("refluxo_pendente_marca");
+    m.ld_a_mem(FAIXA_PENDENTE);
+    m.and_imm(0xd0);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(FAIXA_RASCUNHO + 14);
+    m.or_r(REG_A);
+    m.ld_r_r(REG_A, REG_B);
+    m.jp_cond_rotulo(COND_Z, "refluxo_pendente_sem_attrs");
+    m.or_imm(0x20);
+    m.rotulo("refluxo_pendente_sem_attrs");
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(FAIXA_RASCUNHO + 13);
+    m.or_r(REG_B);
+    m.or_imm(0x10);
+    m.ld_mem_a(FAIXA_PENDENTE);
+    m.xor_r(REG_A);
+    m.ld_mem_a(FAIXA_PREPARANDO);
+    m.ld_r_imm(REG_A, 1);
+    m.ldh_imm_a(0x70);
+    m.ret();
+}
+
 
 fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
     let (largura, altura): (u8, u8) = match config.espelhamento {
@@ -5397,7 +7572,25 @@ fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
     m.jp_cond_rotulo(COND_C, "janela_y0_ok");
     m.sub_imm(altura);
     m.rotulo("janela_y0_ok");
+    // Corte Y: cena rolando ou com faixa usa 80 px (horizonte e
+    // pinguim visiveis na partida). Cena estatica sem faixa e sem
+    // rolagem (mapa ANTARCTICA, telas de texto/mapa em geral) usa
+    // o corte centrado de 48 px, como o X: com 80 px o mapa
+    // perdia a moldura de cima e o topo do continente e sobrava
+    // faixa preta embaixo (etapa 15). Sprites acompanham pelo
+    // modo estatico da assinatura da OAM (ver aplicar_oam).
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(ROLAGEM_X);
+    m.ld_r_r(REG_C, REG_A);
+    m.ld_a_mem(ROLAGEM_Y);
+    m.or_r(REG_C);
+    m.ld_r_r(REG_A, REG_B);
+    m.jp_cond_rotulo(COND_NZ, "janela_y0_rolando");
+    m.add_a_imm(6); // corte centrado: (240-144)/2 = 48 px
+    m.jp_rotulo("janela_y0_corte");
+    m.rotulo("janela_y0_rolando");
     m.add_a_imm(10); // corte Y de 80 px: horizonte e pinguim visiveis
+    m.rotulo("janela_y0_corte");
     m.cp_imm(altura);
     m.jp_cond_rotulo(COND_C, "janela_y0_corte_ok");
     m.sub_imm(altura);
@@ -5759,6 +7952,32 @@ fn montar_copiar_janela(m: &mut Montador, config: ConfigRuntime) {
     m.ld_a_mem(VIDEO_MODO);
     m.or_r(REG_A);
     m.jp_cond_rotulo(COND_NZ, "janela_completa_fim");
+    // Origem nova invalida tambem o buffer de atributos, que foi
+    // copiado para a origem anterior: forca o bit2 para o
+    // aplicar_video recopiar os atributos logo depois dos tiles,
+    // mesmo sem escrita de atributo nova (etapa 15; sem isso a
+    // troca de cena/corte mostrava tiles novos com atributos da
+    // cena anterior).
+    m.ld_a_mem(VIDEO_X0);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(JANELA_X0_ANTERIOR);
+    m.cp_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "janela_origem_nova");
+    m.ld_a_mem(VIDEO_Y0);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(JANELA_Y0_ANTERIOR);
+    m.cp_r(REG_B);
+    m.jp_cond_rotulo(COND_NZ, "janela_origem_nova");
+    m.ld_a_mem(HUD_ATIVO);
+    m.ld_r_r(REG_B, REG_A);
+    m.ld_a_mem(JANELA_HUD_ANTERIOR);
+    m.cp_r(REG_B);
+    m.jp_cond_rotulo(COND_Z, "janela_origem_mesma");
+    m.rotulo("janela_origem_nova");
+    m.ld_a_mem(VIDEO_SUJO_ATUAL);
+    m.or_imm(0x04);
+    m.ld_mem_a(VIDEO_SUJO_ATUAL);
+    m.rotulo("janela_origem_mesma");
     m.ld_a_mem(VIDEO_X0);
     m.ld_mem_a(JANELA_X0_ANTERIOR);
     m.ld_a_mem(VIDEO_Y0);
@@ -5975,12 +8194,13 @@ fn montar_joypad(m: &mut Montador) {
     m.or_imm(0x40);
     m.ret();
     m.rotulo("ler_joypad_desloca");
+    // Preserva BC/DE (etapa 7): shim de cauda.
     m.ld_a_mem(JOYPAD_DESLOCAMENTO);
-    m.ld_r_r(REG_B, REG_A);
+    m.ldh_imm_a((TEMP2 & 0xff) as u8);
     m.srl_r(REG_A);
     m.or_imm(0x80); // depois dos 8 botoes, le 1
     m.ld_mem_a(JOYPAD_DESLOCAMENTO);
-    m.ld_r_r(REG_A, REG_B);
+    m.ldh_a_imm((TEMP2 & 0xff) as u8);
     m.and_imm(0x01);
     m.or_imm(0x40);
     m.ret();
@@ -6391,5 +8611,43 @@ fn montar_joypad(m: &mut Montador) {
     for valor in [0x00u8, 0x01, 0x02, 0x05, 0x15, 0x17, 0x25, 0x26,
                   0x27, 0x35, 0x37, 0x45, 0x47, 0x55, 0x65, 0x75] {
         m.byte(valor);
+    }
+}
+
+#[cfg(test)]
+mod testes_paleta {
+    use super::*;
+
+    // Etapa 15: o refinamento pelo otimo perceptual nao piora
+    // nenhum indice no modelo de LCD declarado e melhora os
+    // saturados que a inversa com corte errava ($12, $29).
+    #[test]
+    fn tabela_refinada_nao_piora_e_melhora_saturados() {
+        for politica in [perfil::PoliticaPaleta::VivaLcd, perfil::PoliticaPaleta::Fiel] {
+            let (tabela, relatorio) = tabela_paleta(politica, false);
+            assert!(relatorio.is_none());
+            let simples = rede_neural::cor::tabela_deterministica(politica_cor(politica));
+            let mut soma_refinada = 0.0;
+            let mut soma_simples = 0.0;
+            for indice in 0..64u8 {
+                let refinado =
+                    rede_neural::cor::erro_cor(indice, tabela[indice as usize], politica_cor(politica), 0);
+                let simples_erro =
+                    rede_neural::cor::erro_cor(indice, simples[indice as usize], politica_cor(politica), 0);
+                assert!(
+                    refinado <= simples_erro + 1e-9,
+                    "indice ${indice:02x} piorou: {refinado} > {simples_erro}"
+                );
+                soma_refinada += refinado;
+                soma_simples += simples_erro;
+            }
+            assert!(soma_refinada < soma_simples);
+        }
+        // Legada continua byte a byte a tabela historica.
+        let (legada, _) = tabela_paleta(perfil::PoliticaPaleta::Legada, false);
+        assert_eq!(
+            legada,
+            rede_neural::cor::tabela_deterministica(rede_neural::cor::PoliticaCor::Legada)
+        );
     }
 }

@@ -52,23 +52,38 @@ hardware.
 | Etapa 3 (IR rebaixada) | 44,9/s | +39% na mesma carga |
 | Etapa 4 (custo guiado) | 47,5/s | janela incremental, fila de NMI |
 | Etapa 5 integrada | 48,4/s | tick de áudio na taxa da tela custa trabalho |
-| Etapa 6 (vídeo/hardware) | **49,4/s** | título ~56/s; variante D 49,4/s |
+| Etapa 6 (vídeo/hardware) | **49,4/s** | título ~56/s; variante D 49,4/s; método histórico |
+| Etapa 7 (desempenho) | **45,94/s** | método reconstruído; etapa 6 no mesmo método: 44,74/s; título 59,73/s |
+| Etapa 8 (mappers) | **45,94/s** | mesmo método, idêntico à etapa 7 (780 quadros GBC, mesma distribuição); sintética CNROM ~58,2/s trocando CHR a cada 32 quadros |
+| Etapa 9 (perfis/idiomas) | **45,94/s** | ROM byte-idêntica à etapa 8 |
+| Etapa 10 (perfeição) | **48,62/s** | 737 quadros GBC, distribuição {0: 157, 1: 569, 2: 3, 3: 7, 4: 1}, 21,3% repetidas; fusão de laços em bloco + cache de grupo da faixa |
+| Etapa 11 (perfeição) | **61,05/s** | 587 quadros GBC, distribuição {0: 27, 1: 522, 2: 36, 3: 1, 4: 1}, 4,6% repetidas; sprite 0 por equivalência, fusões multi-bloco, OAM exato, faixa adiada sob backlog; fase sustentada 130.204 T/quadro |
+| Etapa 12 (legibilidade) | **60,84/s** | 589 quadros GBC; refluxo de HUD/logo sem esmagar |
+| Etapa 13 (cores) | **60,95/s** | 588 quadros GBC; paleta viva-lcd, ênfase/cinza do $2001 |
+| Etapa 14 (currículo da rede) | **60,95/s** | ROM byte-idêntica à etapa 13 |
+| Etapa 15 (cor/mapa, estado atual) | **60,43/s** | 593 quadros GBC; atributo da troca de cena corrigido, mapa centrado, paleta refinada (ΔE 9,94→8,69); soak 36.000 quadros sem congelar |
 
-Meta: 60,1/s. Hoje ~27% das telas repetem o quadro anterior
-(distribuição de lógica por VBlank medida: padrão 0/1/2), o que se
-sente como fluidez irregular. Pacing de passo fixo (1 NMI/VBlank)
+Meta: 60,1/s — fechada nesta carga na etapa 11 (61,05/s, 4,6% de
+telas repetidas, contra 21,3% na etapa 10 e 27,8% na etapa 7) e
+mantida na etapa 15 (60,43/s, estado atual). O número histórico da etapa 6
+(49,4/s) e o da etapa 7 (45,94/s) usam métodos/alinhamentos
+diferentes; pelo mesmo método reconstruído, a etapa 6 mede 44,74/s. Pacing de passo fixo (1 NMI/VBlank)
 foi testado e **rejeitado por medição**: não melhorou a distribuição
 e derrubou o título. Janela longa (3.600 quadros) roda mais lenta
 que a carga de 600 — declarado nos relatórios, não escondido.
 
 ## Onde o tempo vai
 
-Custo estimado recalibrado (etapa 4): código ~110 mil T +
-apresentação ~28 mil T por quadro de lógica, contra orçamento de
-139,6 mil T de trabalho — mas o tempo decorrido medido é maior, e a
-diferença é espera/pacing. A cura continua sendo trabalho por quadro
-abaixo do orçamento com folga, via otimizações semânticas com prova
-(fusões de latch/laço de cópia e alocação entre blocos seguem
-propostas sem prova fechada). Espaçar o preparo da apresentação de
-forma agressiva foi medido, piorou a carga longa e foi revertido:
-neste projeto, otimização sem medição não entra.
+Na etapa 7, o simulador interno mediu trabalho médio de 130.337
+T/quadro, abaixo do orçamento de 139.600 T, mas tempo decorrido de
+183.556 T/quadro: espera de 53.218 T/quadro em fases baratas e
+saturação da fila de NMI nas caras. São 319/600 intervalos acima do
+período GBC de 140.448 T, excesso de 31.484.868 T contra folga de
+5.620.256 T; piores intervalos de 3.710.124 T e 2.128.212 T em
+transições de cena com upload de VRAM. O gargalo é a distribuição,
+não a média: 60,1/s exige trabalho dentro do orçamento em
+praticamente todo quadro, sem stalls de transição. Fusões de
+latch/laço de cópia e alocação entre blocos seguem sem prova fechada
+suficiente para entrar. Espaçar o preparo da apresentação de forma
+agressiva foi medido, piorou a carga longa e foi revertido: neste
+projeto, otimização sem medição não entra.

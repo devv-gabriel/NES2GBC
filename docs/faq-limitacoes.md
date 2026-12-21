@@ -9,18 +9,24 @@ GBC foi medido e descartado: 15,5% da CPU do NES, faltam 6,4× (ver
 
 ## Quais jogos convertem hoje?
 
-Jogos **mapper 0 (NROM)**, PRG de 16 ou 32 KiB — o território do
-Antarctic Adventure e dos jogos simples da primeira geração. Cada
-jogo sai com cobertura declarada em número e validação contra a
-máquina fiel; cobertura baixa aparece como risco no comando
-`analisar`, antes de gerar ROM.
+Pelo caminho semântico: **mapper 0 (NROM)**, PRG de 16 ou 32 KiB;
+**mapper 2 (UxROM)**, PRG de 32–256 KiB com CHR RAM; e **mapper 3
+(CNROM)**, PRG de 16/32 KiB com CHR ROM de 16–64 KiB. UxROM/CNROM
+foram provados com ROMs sintéticas próprias (diferencial oráculo ×
+IR, ROM gerada no PyBoy, soak) — nenhum jogo comercial desses
+mappers foi convertido ainda, e jogo real pode exercitar caminhos
+que a sintética não exercita. Cada jogo sai com cobertura declarada
+em número; cobertura baixa aparece como risco no `analisar`.
 
 ## E MMC1/MMC3, os jogos famosos?
 
-Não funcionam hoje. O caminho declarado: a máquina do NES aprende
-cada mapper (banco de programa/gráfico, IRQ de varredura no MMC3) e
-a do GBC responde com o MBC5. É etapa futura, não suporte existente
-— qualquer lista maior que "mapper 0" está errada.
+MMC1 (mapper 1) está **parcial**: oráculo com registrador serial,
+modos PRG/CHR e espelhamento dinâmico, descoberta e IR provados por
+diferencial com ROM sintética — mas a ROM `.gbc` do MMC1 ainda não
+é gerada, e o pedido é recusado com erro claro. MMC3 (IRQ de
+varredura) não começou. Qualquer lista maior que "0, 2 e 3 gerando;
+1 em oráculo/IR" está errada. Ver
+[`maquina-semantica-etapa-8.md`](maquina-semantica-etapa-8.md).
 
 ## Por que a tela não é igual à do NES?
 
@@ -32,12 +38,26 @@ sprites 64→40. As opções (corte, squash, janela mais alta, câmera)
 são escolha de quem joga, com capturas comparativas — ver
 [`apresentacao-grafica.md`](apresentacao-grafica.md).
 
-## Por que a fluidez ainda é estranha?
+## A fluidez fechou?
 
-A lógica roda a ~49 quadros/s contra a tela a 59,7/s: ~27% das
-telas repetem o quadro anterior, em padrão irregular. A meta é os
-60,1/s do NES; o som já foi desacoplado desse relógio e anda a ~99%
-do andamento original, mas a lógica ainda não chegou lá.
+Na carga medida do Antarctic Adventure, sim: a lógica roda a
+**60,43 quadros/s** pelo método reproduzível (etapa 15; 600
+quadros de lógica em 593 quadros GBC), acima dos 60,1/s do NES
+nessa carga. Histórico rotulado: 48,62/s na etapa 10, 61,05/s na
+11, 60,84/s na 12, 60,95/s nas 13–14. Isso não é precisão de
+ciclos do NES: temporização é por quadro/efeito, sprite 0 é
+aproximado e sob backlog o HUD pode atrasar alguns quadros. O som
+é desacoplado desse relógio e anda a ~99% do andamento original.
+
+## E a rede neural, ela decide a conversão?
+
+Não. A rede propõe, a prova determinística dispõe: 13 frentes
+desligadas por padrão, nenhuma muda a ROM sem porta de prova.
+Classificar não é materializar (frentes novas são triagem), o
+corpus sintético não transfere para ROM real no
+leave-one-ROM-out e `rotinas` em trace real é fraco. O autotreino
+por ROM e o relato de problema são locais, junto do perfil. Ver
+[`rede-neural-curriculo.md`](rede-neural-curriculo.md).
 
 ## O som é igual ao do NES?
 
@@ -50,9 +70,11 @@ usa, outros podem precisar. Ver [`som.md`](som.md).
 
 Provado no GBC kiwi CGB-001 de Gabriel com flashcart GB Pro+ REV.H:
 boot, título, menu, mapa, partida e som no andamento, com vídeo do
-aparelho. O mesmo vídeo pegou HUD ausente e título degradado fora
-do emulador; a correção (etapa 6) aguarda reteste no hardware.
-SameBoy ainda não foi testado. Não atualize o firmware do GB Pro+:
+aparelho. Vídeos posteriores pegaram HUD/placar, cores incorretas e
+problemas de mapa fora do emulador; as correções das etapas 12–15
+aguardam reteste no hardware — cor exata, buracos da pista e
+progressão de fase só o aparelho confirma. SameBoy/BGB ainda não
+foram testados. Não atualize o firmware do GB Pro+:
 nesse modelo ele é congelado e atualizar pode matar o cartucho.
 
 ## Preciso do ROM original?
@@ -60,7 +82,7 @@ nesse modelo ele é congelado e atualizar pode matar o cartucho.
 Sim — o projeto não inclui ROM de jogo nenhum, e os pacotes de
 código-fonte são auditados para não conter ROM. Para exercitar a
 ferramenta sem jogo, `nes2gbc gerar-rom-teste teste.nes` gera uma
-ROM sintética.
+ROM sintética (há variantes `-uxrom`, `-cnrom` e `-mmc1`).
 
 ## O que acontece com código que a descoberta não alcança?
 
@@ -79,10 +101,16 @@ reprodução ciclo a ciclo do NES.
 
 ## Limites resumidos
 
-- Só mapper 0; sem MMC1/MMC3/UxROM.
-- Partida ~49/s (meta 60,1/s), telas repetidas, fluidez irregular.
+- Gerando `.gbc`: mapper 0, 2/UxROM (só CHR RAM) e 3/CNROM,
+  provados com sintéticas; MMC1 só oráculo/IR; sem MMC3.
+- Partida do Antarctic 60,43/s pelo método reproduzível (etapa
+  15), acima dos 60,1/s do NES nesta carga; sem precisão de ciclos.
 - Perdas geométricas declaradas; sprites 64→40, 10/linha.
 - Som sem DMC/sweep; envelope/length aproximados.
-- HUD/título da etapa 6 não provados ainda no hardware; SameBoy não
-  testado.
+- HUD/título/cor/mapa corrigidos no emulador, aguardando reteste
+  no CGB-001; buracos/progressão pendentes; SameBoy/BGB não
+  disponíveis neste ambiente.
+- Rede neural: classificar ≠ materializar; sintético não transfere
+  para ROM real; `rotinas` LORO fraco; tudo desligado por padrão e
+  atrás de porta de prova.
 - Nenhuma versão é declarada 100% funcional.

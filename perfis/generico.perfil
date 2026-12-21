@@ -1,0 +1,26 @@
+# Perfil generico do nes2gbc: o padrao, sem excecao de mapper nem de jogo.
+# Etapa 12: apresentacao automatica detecta HUD/texto/contador no
+# oraculo e reflui sem esmagar quando provado; sem prova cai para a
+# faixa comprimida declarando no relatorio de conversao.
+# Etapa 13: paleta viva-lcd compensa o LCD reflexivo do GBC (cores
+# corretas no hardware real; saturadas demais no emulador). fiel =
+# RGB555 mais proximo da referencia NES; legada = tabela ate a 12.
+# Etapa 15: viva-lcd/fiel refinadas pelo otimo perceptual no PC;
+# cena estatica sem faixa usa corte centrado e atributo/paleta
+# sujos nao sao descartados na apresentacao.
+nome = generico
+espelhamento = cabecalho
+tela.politica = faixa-window
+apresentacao.hud = automatico
+apresentacao.hud_fonte = original
+apresentacao.hud_linhas_max = 3
+apresentacao.hud_posicao = original
+apresentacao.hud_confianca_minima = provado
+apresentacao.logo = automatico
+apresentacao.texto_tela_cheia = nao
+apresentacao.paleta = viva-lcd
+som.tick_desacoplado = automatico
+desempenho.teto_fila_nmi = 32
+desempenho.teto_ticks_audio = 3
+desempenho.rede_neural = nao
+descoberta.quadros_trace = 1800

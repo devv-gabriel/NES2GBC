@@ -26,10 +26,10 @@ use std::fmt;
 use descobrir::{Descoberta, Local};
 use ines::Rom;
 use montador::Montador;
-use runtime::ConfigRuntime;
+use runtime::{ConfigRuntime, ModoApresentacaoRuntime, CAMPO_RUNTIME_VAZIO};
 use traduzir::Contexto;
 
-pub use rebaixar::gerar_semantico;
+pub use rebaixar::{gerar_semantico, gerar_semantico_com_perfil};
 
 #[derive(Debug)]
 pub struct ResultadoGeracao {
@@ -46,6 +46,7 @@ pub struct ResultadoGeracao {
 
 #[derive(Debug)]
 pub enum Erro {
+    MapperNaoSuportado(String),
     CodigoGrandeDemais { tamanho: usize, limite: usize },
     RuntimeGrandeDemais { tamanho: usize },
     Montagem(String),
@@ -55,6 +56,7 @@ pub enum Erro {
 impl fmt::Display for Erro {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MapperNaoSuportado(mensagem) => write!(f, "{mensagem}"),
             Self::CodigoGrandeDemais { tamanho, limite } => write!(
                 f,
                 "codigo traduzido tem {tamanho} bytes e passa do limite de {limite} \
@@ -83,47 +85,54 @@ pub(crate) fn vetor(rom: &Rom, indice: usize) -> u16 {
     u16::from_le_bytes([rom.prg[base], rom.prg[base + 1]])
 }
 
-fn crc32(partes: &[&[u8]]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for parte in partes {
-        for &byte in *parte {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-    }
-    !crc
-}
-
-/// CRC32 (PRG+CHR) das variantes conhecidas do Antarctic Adventure:
-/// a japonesa catalogada e a traducao que Gabriel usa. So para elas o
-/// espelhamento e forcado; outro NROM-128 qualquer segue o cabecalho,
-/// porque ha jogo NROM-128 horizontal de verdade.
-const CRC_ANTARCTIC: [u32; 2] = [0x163e_ccae, 0x3602_4195];
-
-/// Espelhamento efetivo: a placa KONAMI-NROM-128 do Antarctic
-/// Adventure usa espelhamento vertical, mesmo quando o cabecalho
-/// iNES da traducao diz horizontal. Com horizontal, o jogo escreve
-/// na nametable fisica 0 e rola para a NT2 (fisica 1, vazia): tela
-/// errada. A placa manda, nao o cabecalho.
-pub(crate) fn espelhamento_efetivo(rom: &ines::Rom) -> ines::Espelhamento {
-    let antarctic = rom.cabecalho.mapper == 0
-        && rom.prg.len() == 16 * 1024
-        && rom.chr.len() == 8 * 1024
-        && CRC_ANTARCTIC.contains(&crc32(&[&rom.prg, &rom.chr]));
-    if antarctic {
-        ines::Espelhamento::Vertical
-    } else {
-        rom.cabecalho.espelhamento
-    }
+/// Espelhamento efetivo pelo perfil resolvido (etapa 9): o Antarctic
+/// Adventure forca vertical pelo perfil de jogo (CRC32), nao mais por
+/// excecao escondida aqui. Sem perfil informado, a resolucao
+/// automatica reproduz o comportamento anterior.
+pub(crate) fn espelhamento_do_perfil(rom: &ines::Rom, resolvido: &perfil::Resolvido) -> ines::Espelhamento {
+    resolvido.perfil.espelhamento.resolver(rom)
 }
 
 pub fn gerar(rom: &Rom, descoberta: &Descoberta) -> Result<ResultadoGeracao, Erro> {
+    gerar_com_perfil(rom, descoberta, &perfil::resolver_automatico(rom))
+}
+
+/// Decisoes de perfil reconhecidas mas ainda sem materializacao no
+/// runtime: recusar claro em vez de ignorar em silencio.
+pub(crate) fn validar_perfil(resolvido: &perfil::Resolvido) -> Result<(), Erro> {
+    if !resolvido.perfil.politica_tela.implementada() {
+        return Err(Erro::MapperNaoSuportado(format!(
+            "perfil {}: tela.politica = {} ainda nao tem materializacao no runtime; \
+             use faixa-window (a politica medida) ou ajuste o perfil. Nenhum arquivo foi gerado.",
+            resolvido.perfil.nome,
+            resolvido.perfil.politica_tela.nome()
+        )));
+    }
+    // apresentacao.hud = desligado tem materializacao desde a
+    // etapa 12 (Window nunca liga); refluxo/compacto sao decididos
+    // com prova no caminho semantico.
+    Ok(())
+}
+
+pub fn gerar_com_perfil(
+    rom: &Rom,
+    descoberta: &Descoberta,
+    resolvido: &perfil::Resolvido,
+) -> Result<ResultadoGeracao, Erro> {
+    validar_perfil(resolvido)?;
+    if matches!(resolvido.perfil.hud, perfil::ModoHud::Refluxo | perfil::ModoHud::Compacto) {
+        return Err(Erro::MapperNaoSuportado(
+            "apresentacao.hud = refluxo/compacto so tem materializacao no caminho semantico (--semantica); o tradutor antigo nao reflui. Nenhum arquivo foi gerado.".to_string(),
+        ));
+    }
+    if rom.cabecalho.mapper != 0 {
+        return Err(Erro::MapperNaoSuportado(format!(
+            "tradutor opcode a opcode antigo so cobre mapper 0/NROM; \
+             mapper {} ({}) vai pelo caminho semantico (--semantica)",
+            rom.cabecalho.mapper,
+            ines::nome_mapper(rom.cabecalho.mapper)
+        )));
+    }
     if descoberta.instrucoes.is_empty() {
         return Err(Erro::SemInstrucoes);
     }
@@ -156,16 +165,40 @@ pub fn gerar(rom: &Rom, descoberta: &Descoberta) -> Result<ResultadoGeracao, Err
         vetor_reset: vetor(rom, 1),
         vetor_nmi: vetor(rom, 0),
         vetor_irq: vetor(rom, 2),
-        espelhamento: espelhamento_efetivo(rom),
+        espelhamento: espelhamento_do_perfil(rom, resolvido),
         tem_chr: !rom.chr.is_empty(),
-        quantidade_instrucoes: quantidade as u16,
+        chr_tiles_vazios: crate::runtime::tiles_vazios_chr(&rom.chr),
         banco_prg0: 2,
         banco_prg1: 3,
         banco_chr: 4,
         banco_tabela: 5,
         prg_16k: rom.prg.len() <= 16 * 1024,
+        mapper: 0,
+        bancos_prg: 2,
+        bancos_chr_8k: 1,
+        banco_chr_convertida: 0,
         tick_audio: 0, // caminho antigo: tick por quadro de logica
         contador_triangulo: 0,
+        teto_fila_nmi: resolvido.perfil.teto_fila_nmi,
+        teto_ticks_audio: resolvido.perfil.teto_ticks_audio,
+        apresentacao: if resolvido.perfil.hud == perfil::ModoHud::Desligado {
+            ModoApresentacaoRuntime::Desligada
+        } else {
+            ModoApresentacaoRuntime::Comprimida
+        },
+        hud_linha: 3,
+        logo_linha: 9,
+        logo_ativo: true,
+        hud_campos: [CAMPO_RUNTIME_VAZIO; 12],
+        hud_campos_quantidade: 0,
+        logo_campos: [CAMPO_RUNTIME_VAZIO; 12],
+        logo_campos_quantidade: 0,
+        tile_vazio: 0,
+        texto_sprite_tiles: [0; 4],
+        texto_sprite_destinos: [(0, 0); 4],
+        texto_sprite_quantidade: 0,
+        texto_sprite_atributo: 0,
+        paleta_rgb555: runtime::tabela_paleta(resolvido.perfil.paleta, resolvido.perfil.rede_neural).0,
     };
     let (_, rotulos_provisorios) =
         runtime::montar_runtime(config_provisoria).map_err(Erro::Montagem)?;
@@ -264,16 +297,40 @@ pub fn gerar(rom: &Rom, descoberta: &Descoberta) -> Result<ResultadoGeracao, Err
         vetor_reset: vetor(rom, 1),
         vetor_nmi: vetor(rom, 0),
         vetor_irq: vetor(rom, 2),
-        espelhamento: espelhamento_efetivo(rom),
+        espelhamento: espelhamento_do_perfil(rom, resolvido),
         tem_chr: !rom.chr.is_empty(),
-        quantidade_instrucoes: quantidade as u16,
+        chr_tiles_vazios: crate::runtime::tiles_vazios_chr(&rom.chr),
         banco_prg0,
         banco_prg1,
         banco_chr,
         banco_tabela,
         prg_16k: rom.prg.len() <= 16 * 1024,
+        mapper: 0,
+        bancos_prg: 2,
+        bancos_chr_8k: 1,
+        banco_chr_convertida: 0,
         tick_audio: 0, // caminho antigo: tick por quadro de logica
         contador_triangulo: 0,
+        teto_fila_nmi: resolvido.perfil.teto_fila_nmi,
+        teto_ticks_audio: resolvido.perfil.teto_ticks_audio,
+        apresentacao: if resolvido.perfil.hud == perfil::ModoHud::Desligado {
+            ModoApresentacaoRuntime::Desligada
+        } else {
+            ModoApresentacaoRuntime::Comprimida
+        },
+        hud_linha: 3,
+        logo_linha: 9,
+        logo_ativo: true,
+        hud_campos: [CAMPO_RUNTIME_VAZIO; 12],
+        hud_campos_quantidade: 0,
+        logo_campos: [CAMPO_RUNTIME_VAZIO; 12],
+        logo_campos_quantidade: 0,
+        tile_vazio: 0,
+        texto_sprite_tiles: [0; 4],
+        texto_sprite_destinos: [(0, 0); 4],
+        texto_sprite_quantidade: 0,
+        texto_sprite_atributo: 0,
+        paleta_rgb555: runtime::tabela_paleta(resolvido.perfil.paleta, resolvido.perfil.rede_neural).0,
     };
     let (runtime_bytes, rotulos) =
         runtime::montar_runtime(config).map_err(Erro::Montagem)?;
@@ -467,6 +524,7 @@ pub fn gerar(rom: &Rom, descoberta: &Descoberta) -> Result<ResultadoGeracao, Err
             descoberta.alvos_fora_da_rom.len()
         ));
     }
+    relatorio.push_str(&format!("\n{}", resolvido.relatorio()));
     relatorio.push_str(&format!(
         "\ncobertura: {} de {} bytes da PRG classificados como codigo ({:.2}%); \
          blocos: {}; funcoes: {}; conflitos de sobreposicao: {}; \
@@ -549,17 +607,14 @@ mod testes {
     }
 
     #[test]
-    fn crc32_confere_com_o_valor_conhecido() {
-        // CRC32 padrao de "123456789".
-        assert_eq!(crc32(&[b"123456789"]), 0xcbf4_3926);
-        assert_eq!(crc32(&[b"1234", b"56789"]), 0xcbf4_3926);
-    }
-
-    #[test]
     fn nrom128_desconhecido_segue_o_cabecalho() {
-        // NROM-128 horizontal que nao e o Antarctic: nada de forcar
-        // vertical so pelo tamanho da placa.
+        // NROM-128 horizontal que nao e o Antarctic: o perfil
+        // automatico nao forca vertical so pelo tamanho da placa.
         let rom = rom_nrom128_horizontal(vec![0u8; 16 * 1024], vec![0u8; 8 * 1024]);
-        assert_eq!(espelhamento_efetivo(&rom), ines::Espelhamento::Horizontal);
+        let resolvido = perfil::resolver_automatico(&rom);
+        assert_eq!(
+            espelhamento_do_perfil(&rom, &resolvido),
+            ines::Espelhamento::Horizontal
+        );
     }
 }

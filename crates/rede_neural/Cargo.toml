@@ -1,0 +1,8 @@
+[package]
+name = "rede_neural"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rede neural local (MLP deterministica) para ranquear candidatos de otimizacao da IR do nes2gbc, atras de porta de prova deterministica"
+
+[dependencies]

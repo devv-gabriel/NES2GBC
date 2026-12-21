@@ -43,6 +43,9 @@ pub struct Montador {
     contador_local: u32,
 }
 
+// Emissor SM83: nem todo opcode tem uso no codigo gerado atual; o
+// conjunto completo fica como biblioteca do montador.
+#[allow(dead_code)]
 impl Montador {
     pub fn novo(base: u16) -> Self {
         Self {

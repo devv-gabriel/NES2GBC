@@ -47,6 +47,13 @@ efeitos, escritas de APU):
 
 - Roteiro com Start e partida: **1.800 quadros, 0 divergências**.
 - Roteiro só-título: **1.800 quadros, 0 divergências**.
+- Diferencial longo da etapa 7: **32.400 quadros, 0 divergências**
+  em seis roteiros (sem entrada, partida parada/variada, SELECT uma
+  e duas vezes, exploração de menus/partida). União de 3.328
+  endereços executados, 100,0% elevados; valores de cena RAM `$00`
+  de `$00` a `$05`, 117 transições. Não provado como cena rotulada:
+  LEVEL 1/2/3 individual, fases avançadas, fim de fase, Game Over,
+  pausa.
 
 Prova CPU + elevação. O modelo de dispositivos compartilhado não é
 provado aqui (ver validação externa acima).
@@ -56,13 +63,16 @@ provado aqui (ver validação externa acima).
 ROM gerada rodando no PyBoy (modo CGB) contra o oráculo, mesmo
 número de quadros de lógica: no título (quadros 300/600) divergência
 de 8 de 2.048 bytes de RAM (contadores/pilha), OAM e paleta
-idênticas. Roteiro com entrada e quadros tardios divergem por
-fase/amostragem — mesma classe já declarada na validação do
-oráculo, tabelada nos relatórios de etapa.
+idênticas. Na etapa 7, roteiro com Start/direcional: 8 bytes
+diferentes no quadro 300, 325 no 600 e 149 no 900 (mínimos com
+deslocamento de ±5 quadros: 8, 320 e 91). Roteiro com entrada e
+quadros tardios divergem por fase/amostragem, driver de áudio
+desacoplado e sprite 0 virtual — mesma classe já declarada na
+validação do oráculo.
 
 ## Suíte e soak
 
-- `cargo test --workspace`: **109/109** (etapa 6), incluindo flags
+- `cargo test --release --workspace`: **150/150** (etapa 15; histórico: 137/137 na etapa 14, 125/125 na etapa 10, 121/121 na etapa 9, 114/114 na etapa 8), incluindo flags
   de ADC/SBC/CMP exaustivas (256×256×2 casos cada) contra fórmulas
   independentes, descoberta, elevação, máquina GBC e integração
   semântica.

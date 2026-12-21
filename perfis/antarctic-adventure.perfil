@@ -1,0 +1,15 @@
+# Perfil do Antarctic Adventure (CRC32 PRG+CHR 163ECCAE e 36024195).
+# A placa KONAMI-NROM-128 usa espelhamento vertical; o cabecalho da
+# traducao diz horizontal e a placa manda.
+# Etapa 12: HUD/logo por refluxo de tiles integros, sem esmagar.
+# Etapa 13: paleta viva-lcd (relato de cores incorretas no CGB-001).
+# Etapa 15: atributos da troca de cena nao se perdem mais (mapa
+# ANTARCTICA com continente laranja), cena estatica com corte
+# centrado e paleta refinada pelo otimo perceptual (gerar).
+nome = antarctic-adventure
+espelhamento = vertical
+apresentacao.hud = refluxo
+apresentacao.logo = recompor
+apresentacao.hud_linhas_max = 4
+apresentacao.paleta = viva-lcd
+limite = etapa 15: HUD/logo por refluxo de tiles integros, paleta viva-lcd refinada e mapa com atributos/corte corrigidos; SOUTHPOLE segue pequeno, laterais do mapa cortadas e a cor exata no CGB-001 ainda precisa confirmar

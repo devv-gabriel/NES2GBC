@@ -7,7 +7,35 @@
 # conforme publicada pela Free Software Foundation. Veja o arquivo LICENSE.
 
 cmake_minimum_required(VERSION 3.21)
-project(nes2gbc-gui VERSION 0.5.5 LANGUAGES CXX)
+
+# Fonte unica da versao: [workspace.package] version do Cargo.toml da
+# raiz do repositorio. A GUI recebe NES2GBC_VERSAO daqui e usa a mesma
+# constante no titulo, nas boas-vindas, na checagem do nucleo, no
+# Sobre e no Manual — subir a versao e editar so o Cargo.toml.
+# O literal abaixo e reserva para compilar interface-qt fora do
+# repositorio (sem o Cargo.toml ao lado); nesse caso ele precisa ser
+# mantido igual ao do Cargo.toml na mao.
+set(NES2GBC_VERSAO "0.6.0")
+set(CARGO_TOML_RAIZ "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml")
+if(EXISTS "${CARGO_TOML_RAIZ}")
+    file(READ "${CARGO_TOML_RAIZ}" CONTEUDO_CARGO_TOML)
+    set(CMAKE_MATCH_1 "")
+    string(REGEX MATCH
+        "\\[workspace\\.package\\][^[]*version[ \t]*=[ \t]*\"([0-9]+\\.[0-9]+\\.[0-9]+)\""
+        _casamento "${CONTEUDO_CARGO_TOML}")
+    if(CMAKE_MATCH_1)
+        set(NES2GBC_VERSAO "${CMAKE_MATCH_1}")
+    else()
+        message(WARNING
+            "Nao achei [workspace.package] version em ${CARGO_TOML_RAIZ}; "
+            "usando a versao reserva ${NES2GBC_VERSAO}.")
+    endif()
+    # Reconfigurar sozinho quando a versao do Cargo.toml mudar.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CARGO_TOML_RAIZ}")
+endif()
+
+project(nes2gbc-gui VERSION ${NES2GBC_VERSAO} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,6 +48,8 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
 
 add_executable(nes2gbc-gui src/main.cpp)
 target_link_libraries(nes2gbc-gui PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
+target_compile_definitions(nes2gbc-gui PRIVATE
+    NES2GBC_VERSAO="${PROJECT_VERSION}")
 if(MSVC)
     target_compile_options(nes2gbc-gui PRIVATE /W4 /utf-8)
 else()

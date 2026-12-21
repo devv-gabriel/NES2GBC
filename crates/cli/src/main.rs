@@ -17,24 +17,93 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-const VERSAO: &str = "0.5.5";
+mod rede_cli;
+
+const VERSAO: &str = "0.6.0";
+
+/// Idioma da CLI: pt-BR padrao, ingles com --idioma en. Cobre ajuda,
+/// comando perfil e erros de uso; o relatorio de conversao do nucleo
+/// segue em pt-BR nesta etapa (declarado na ajuda em ingles).
+/// 0 = pt-BR (padrao), 1 = ingles, 2 = espanhol.
+static IDIOMA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn ingles() -> bool {
+    IDIOMA.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
+fn espanhol() -> bool {
+    IDIOMA.load(std::sync::atomic::Ordering::Relaxed) == 2
+}
+
+fn uso_en() -> &'static str {
+    "nes2gbc 0.6.0 - semantic NES -> Game Boy Color recompiler\n\
+     \n\
+     USAGE:\n\
+     \x20 nes2gbc analisar <rom.nes> [--detalhes]\n\
+     \x20 nes2gbc explicar <rom.nes> <address>   (e.g. $C000 or 0xC000)\n\
+     \x20 nes2gbc construir <rom.nes> <output.gbc> [--sobrescrever] [--semantica]\n\
+     \x20        [--perfil <name|file.perfil>] [--ajuste key=value]...\n\
+     \x20 nes2gbc perfil <rom.nes> [--perfil <name|file.perfil>] [--ajuste key=value]...\n\
+     \x20 nes2gbc perfil exportar <rom.nes> <output.perfil> [--perfil <name|file.perfil>]\n\
+     \x20 nes2gbc versao | ajuda [--idioma en]\n\
+     \n\
+     PROVEN SCOPE (stage 15, since stage 8): the --semantica path builds an MBC5 .gbc for\n\
+     mapper 0/NROM, mapper 2/UxROM (PRG 32-256 KiB, CHR RAM) and mapper\n\
+     3/CNROM (PRG 16/32 KiB, CHR ROM 16-64 KiB), validated with our own\n\
+     synthetic ROMs and Antarctic Adventure (mapper 0). Mapper 1/MMC1:\n\
+     oracle, discovery and IR proven; its .gbc is not generated yet.\n\
+     Configuration profiles (stage 9): --perfil picks a built-in profile\n\
+     (automatico, generico, mapper-0..3, antarctic-adventure) or a\n\
+     .perfil file; --ajuste key=value overrides single decisions. With\n\
+     no profile given, output is identical to before. The conversion\n\
+     report itself is still in Portuguese in this stage; see\n\
+     docs/en/ for English documentation."
+}
+
+fn uso_es() -> &'static str {
+    "nes2gbc 0.6.0 - recompilador semantico NES -> Game Boy Color\n\
+     \n\
+     USO:\n\
+     \x20 nes2gbc analizar <rom.nes> [--detalhes]  (comandos en portugues)\n\
+     \x20 nes2gbc construir <rom.nes> <salida.gbc> [--sobrescrever] [--semantica]\n\
+     \x20        [--perfil <nombre|archivo.perfil>] [--ajuste clave=valor]...\n\
+     \x20 nes2gbc perfil <rom.nes> [--perfil <nombre|archivo.perfil>]\n\
+     \x20 nes2gbc perfil exportar <rom.nes> <salida.perfil>\n\
+     \x20 nes2gbc versao | ajuda [--idioma es]\n\
+     \n\
+     ALCANCE PROBADO (etapa 15, desde la etapa 8): la ruta --semantica genera un .gbc MBC5\n\
+     para mapper 0/NROM, mapper 2/UxROM y mapper 3/CNROM; MMC1 aun sin\n\
+     .gbc. Perfiles de configuracion (etapa 9): --perfil elige un perfil\n\
+     integrado (automatico, generico, mapper-0..3, antarctic-adventure)\n\
+     o un archivo .perfil; sin perfil, la salida es identica a la de\n\
+     antes. El informe de conversion sigue en portugues en esta etapa;\n\
+     ver docs/es/ para la documentacion en espanol."
+}
 
 fn uso() -> &'static str {
-    "nes2gbc 0.5.5 - recompilador estatico NES -> Game Boy Color\n\
+    "nes2gbc 0.6.0 - recompilador semantico NES -> Game Boy Color\n\
      \n\
      USO:\n\
      \x20 nes2gbc analisar <rom.nes> [--detalhes]\n\
      \x20 nes2gbc explicar <rom.nes> <endereco>   (ex.: $C000 ou 0xC000)\n\
      \x20 nes2gbc construir <rom.nes> <saida.gbc> [--sobrescrever] [--semantica]\n\
-     \x20 nes2gbc gerar-rom-teste <saida.nes>\n\
+     \x20 nes2gbc gerar-rom-teste[-uxrom|-cnrom|-mmc1|-enfase] <saida.nes>\n\
+     \x20 nes2gbc rede [treinar|estado|trace <rom.nes> [--perfil <arquivo.perfil>]]\n\
+     \x20 nes2gbc rede exportar|importar <rom.nes> <arquivo.perfil>\n\
+     \x20 nes2gbc relato registrar <rom.nes> --categoria <chave> --descricao <texto>\n\
+     \x20 nes2gbc relato listar <rom.nes> [--perfil <arquivo.perfil>]\n\
      \x20 nes2gbc versao\n\
      \x20 nes2gbc ajuda\n\
      \n\
-     ESTADO: parser iNES/NES 2.0, decodificador 6502, descoberta de codigo\n\
-     (mapper 0/NROM), IR, backend SM83 opcode a opcode, runtime com shim\n\
-     de PPU/joypad e geracao de ROM .gbc MBC5. Audio completo, mappers com\n\
-     banco ainda sao trabalho em andamento. O layout multi-banco ja\n\
-     comporta jogos NROM de 16/32 KiB como Antarctic Adventure."
+     ESCOPO PROVADO (etapa 15, desde a etapa 8): caminho --semantica gera .gbc MBC5 para\n\
+     mapper 0/NROM, mapper 2/UxROM (PRG 32-256 KiB, CHR RAM) e mapper\n\
+     3/CNROM (PRG 16/32 KiB, CHR ROM 16-64 KiB), validado com ROMs\n\
+     sinteticas proprias e no Antarctic Adventure (mapper 0). Mapper\n\
+     1/MMC1: oraculo, descoberta e IR com diferencial provados; a ROM\n\
+     .gbc do MMC1 ainda nao e gerada. Sem --semantica, o tradutor\n\
+     antigo opcode a opcode aceita so mapper 0. Outros mappers sao\n\
+     recusados com o motivo. Gerar .gbc nao promete jogo perfeito:\n\
+     leia o relatorio e docs/faq-limitacoes.md."
 }
 
 fn ler_rom(caminho: &str) -> Result<ines::Rom, String> {
@@ -67,9 +136,10 @@ fn classificar(rom: &ines::Rom, descoberta: &descobrir::Descoberta) {
             paleta += 1;
         }
     }
-    // Texto: sequencias imprimiveis fora do codigo descoberto.
-    let base = if rom.prg.len() == 16 * 1024 { 0xc000usize } else { 0x8000 };
-    let mut textos: Vec<(usize, String)> = Vec::new();
+    // Texto: sequencias imprimiveis fora do codigo descoberto. O rotulo
+    // e banco+deslocamento, porque com troca de banco o mesmo endereco
+    // de CPU existe em varios bancos.
+    let mut textos: Vec<(String, String)> = Vec::new();
     let mut inicio: Option<usize> = None;
     for i in 0..=rom.prg.len() {
         let imprimivel = i < rom.prg.len()
@@ -80,7 +150,7 @@ fn classificar(rom: &ines::Rom, descoberta: &descobrir::Descoberta) {
             (false, Some(comeco)) => {
                 if i - comeco >= 4 {
                     textos.push((
-                        base + comeco,
+                        format!("banco {} +${:04X}", comeco / 0x4000, comeco % 0x4000),
                         String::from_utf8_lossy(&rom.prg[comeco..i]).into_owned(),
                     ));
                 }
@@ -105,7 +175,7 @@ fn classificar(rom: &ines::Rom, descoberta: &descobrir::Descoberta) {
     let dados = rom.prg.len() - descoberta.bytes_codigo.len();
     println!("classificacao do ROM (destino de cada parte no GBC):");
     println!(
-        "  codigo: {} instrucoes, {} bytes -> SM83 traduzido em bancos MBC5",
+        "  codigo: {} instrucoes, {} bytes -> SM83 nativo em bancos MBC5 (identidade por banco PRG)",
         descoberta.instrucoes.len(),
         descoberta.bytes_codigo.len()
     );
@@ -122,15 +192,15 @@ fn classificar(rom: &ines::Rom, descoberta: &descobrir::Descoberta) {
         "  fundo: pattern table 0: {bg_desenhados} tiles desenhados, {bg_brancos} em branco -> VRAM banco 0/1 conforme ctrl bit4"
     );
     println!(
-        "  audio: {audio} acessos a APU ($4000-$4017) -> pulsos aproximados em CH1/CH2; triangulo/ruido/DPCM sem equivalente ainda"
+        "  audio: {audio} acessos a APU ($4000-$4017) -> canais do GBC (pulsos, triangulo na wave, ruido); DMC e sweep limitados, ver docs/faq-limitacoes.md"
     );
     println!("  joypad: {joypad} acessos a $4016 -> joypad do GBC amostrado");
     if textos.is_empty() {
         println!("  texto legivel: nenhum trecho ASCII fora do codigo (fonte pode ser tiles, nao texto)");
     } else {
         println!("  texto legivel: {} trecho(s), primeiros:", textos.len());
-        for (endereco, texto) in textos.iter().take(8) {
-            println!("    ${endereco:04X}: {texto:?}");
+        for (onde, texto) in textos.iter().take(8) {
+            println!("    {onde}: {texto:?}");
         }
     }
 }
@@ -139,7 +209,7 @@ fn classificar(rom: &ines::Rom, descoberta: &descobrir::Descoberta) {
 fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
     let rom = ler_rom(caminho)?;
     let cabecalho = &rom.cabecalho;
-    println!("arquivo: {caminho}");
+    println!("{}: {caminho}", if ingles() { "file" } else { "arquivo" });
     println!(
         "formato: {} | mapper {} ({}){} | espelhamento {} | bateria: {} | treinador: {}",
         if cabecalho.nes2 { "NES 2.0" } else { "iNES" },
@@ -160,38 +230,21 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
         cabecalho.tamanho_chr / 1024,
         if cabecalho.tamanho_chr == 0 { " (CHR RAM)" } else { "" }
     );
-    // Perfil do alvo atual: Antarctic Adventure (KONAMI-NROM-128).
-    if cabecalho.mapper == 0 && cabecalho.tamanho_prg == 16 * 1024 && cabecalho.tamanho_chr == 8 * 1024 {
-        let mut dados = rom.prg.clone();
-        dados.extend_from_slice(&rom.chr);
-        let crc = crc32(&dados);
-        println!(
-            "perfil: NROM-128 (PRG 16 KiB + CHR 8 KiB), compativel com Antarctic Adventure; CRC32 PRG+CHR = {crc:08X}{}",
-            if crc == 0x163e_ccae {
-                " (confere com a variante catalogada do Antarctic Adventure)"
-            } else {
-                ""
-            }
-        );
-        if format!("{}", cabecalho.espelhamento) != "vertical" {
-            println!(
-                "aviso: a placa KONAMI-NROM-128 do Antarctic Adventure usa espelhamento vertical, \
-                 mas o cabecalho deste arquivo diz {}; se a imagem sair errada, o cabecalho e o suspeito",
-                cabecalho.espelhamento
-            );
-        }
-    }
+    // Perfil de configuracao detectado (etapa 9): padrao -> mapper
+    // -> jogo (CRC32), com a origem de cada decisao.
+    println!("{}", perfil::resolver_automatico(&rom).relatorio());
     if cabecalho.bytes_extras > 0 {
         println!("aviso: {} byte(s) extras apos PRG+CHR", cabecalho.bytes_extras);
     }
 
-    if cabecalho.mapper != 0 {
-        println!(
-            "RESULTADO: nao suportado - mapper {} ({}); esta versao so converte mapper 0 (NROM)",
-            cabecalho.mapper,
-            ines::nome_mapper(cabecalho.mapper)
-        );
+    if let Err(motivo) = ines::validar_mapper(&rom) {
+        println!("RESULTADO: nao suportado - {motivo}");
         return Ok(());
+    }
+    if cabecalho.mapper == 1 {
+        println!(
+            "aviso: mapper 1/MMC1 tem oraculo, descoberta e IR provados (etapa 8), mas a ROM .gbc do MMC1 ainda nao e gerada; a analise abaixo e do codigo, nao uma promessa de conversao"
+        );
     }
     let descoberta = match descobrir::descobrir(&rom) {
         Ok(descoberta) => descoberta,
@@ -278,7 +331,21 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
         ));
     }
     if motivos.is_empty() {
-        println!("RESULTADO: convertivel sem risco conhecido (mapper 0/NROM)");
+        println!(
+            "RESULTADO: convertivel sem risco conhecido (mapper {}/{}){}",
+            cabecalho.mapper,
+            ines::nome_mapper(cabecalho.mapper),
+            if cabecalho.mapper == 1 {
+                " - mas sem geracao de .gbc do MMC1 nesta etapa"
+            } else {
+                " pelo caminho --semantica"
+            }
+        );
+    } else if cabecalho.mapper == 1 {
+        println!(
+            "RESULTADO: analise do MMC1 com risco - {}; e a ROM .gbc do MMC1 ainda nao e gerada nesta etapa.",
+            motivos.join("; ")
+        );
     } else {
         println!(
             "RESULTADO: convertivel COM RISCO - {}. Gerar o .gbc nao garante que o jogo rode.",
@@ -322,21 +389,6 @@ fn analisar(caminho: &str, detalhes: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn crc32(dados: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in dados {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
 fn analisar_endereco(texto: &str) -> Result<u16, String> {
     let limpo = texto
         .trim()
@@ -364,7 +416,10 @@ fn explicar(caminho: &str, endereco_texto: &str) -> Result<(), String> {
             ""
         }
     );
-    println!("Este endereco entra na traducao opcode a opcode se for alcancado pela descoberta; confira o veredito do comando analisar.");
+    if matches!(rom.cabecalho.mapper, 1 | 2) && endereco < 0xc000 {
+        println!("aviso: no mapper {} o endereco ${endereco:04X} fica em janela comutavel; a instrucao acima e a do banco indicado e outros bancos podem ter codigo diferente no mesmo endereco.", rom.cabecalho.mapper);
+    }
+    println!("Confira o veredito do comando analisar; a conversao atual e o caminho --semantica.");
     Ok(())
 }
 
@@ -435,8 +490,101 @@ pub fn gerar_rom_teste() -> Vec<u8> {
 /// traduz opcode a opcode para SM83 e escreve o ROM MBC5. Se qualquer
 /// etapa falhar, nenhum arquivo de saida e criado ou alterado: escrevemos
 /// primeiro num temporario ao lado e so renomeamos no sucesso.
+#[cfg(test)]
 fn construir(entrada: &str, saida: &str, sobrescrever: bool) -> Result<(), String> {
-    construir_com(entrada, saida, sobrescrever, false)
+    construir_com(entrada, saida, sobrescrever, false, &OpcoesPerfil::default())
+}
+
+/// Opcoes de perfil da linha de comando: nome embutido ou arquivo
+/// .perfil, mais ajustes manuais chave=valor (maior precedencia).
+#[derive(Default)]
+struct OpcoesPerfil {
+    escolhido: Option<String>,
+    ajustes: Vec<String>,
+}
+
+impl OpcoesPerfil {
+    /// Resolve o perfil final para este ROM, com erro claro em pt-BR
+    /// para nome desconhecido, arquivo ilegivel ou ajuste invalido.
+    fn resolver(&self, rom: &ines::Rom) -> Result<perfil::Resolvido, String> {
+        let mut ajustes = perfil::PerfilParcial::default();
+        for ajuste in &self.ajustes {
+            let (chave, valor) = ajuste.split_once('=').ok_or_else(|| {
+                format!("ajuste invalido: {ajuste} (use --ajuste chave=valor, ex.: --ajuste espelhamento=vertical)")
+            })?;
+            perfil::aplicar_decisao(&mut ajustes, chave.trim(), valor.trim())
+                .map_err(|erro| format!("ajuste {ajuste}: {erro}"))?;
+        }
+        let tem_ajustes = !self.ajustes.is_empty();
+        match &self.escolhido {
+            None => Ok(perfil::resolver(
+                rom,
+                None,
+                false,
+                tem_ajustes.then_some(&ajustes),
+            )),
+            Some(nome) if perfil::NOMES_EMBUTIDOS.contains(&nome.as_str()) => {
+                let parcial = perfil::parcial_embutido(nome)?;
+                let origem = format!("perfil escolhido: {nome}");
+                Ok(perfil::resolver(
+                    rom,
+                    parcial.as_ref().map(|p| (p, origem.as_str())),
+                    nome == "generico",
+                    tem_ajustes.then_some(&ajustes),
+                ))
+            }
+            Some(caminho) => {
+                let texto = fs::read_to_string(caminho).map_err(|erro| {
+                    format!(
+                        "nao consegui ler o perfil {caminho}: {erro}. Nomes embutidos: {}",
+                        perfil::NOMES_EMBUTIDOS.join(", ")
+                    )
+                })?;
+                let parcial = perfil::analisar_texto(&texto)
+                    .map_err(|erro| format!("{caminho}: {erro}"))?;
+                let origem = format!("arquivo de perfil: {caminho}");
+                Ok(perfil::resolver(
+                    rom,
+                    Some((&parcial, origem.as_str())),
+                    false,
+                    tem_ajustes.then_some(&ajustes),
+                ))
+            }
+        }
+    }
+}
+
+/// Mostra o perfil detectado/resolvido de um ROM, sem converter.
+fn mostrar_perfil(caminho: &str, opcoes: &OpcoesPerfil) -> Result<(), String> {
+    let rom = ler_rom(caminho)?;
+    let resolvido = opcoes.resolver(&rom)?;
+    println!("{}: {caminho}", if ingles() { "file" } else { "arquivo" });
+    println!(
+        "mapper {} ({}) | PRG {} KiB | CHR {} KiB | espelhamento do cabecalho: {}",
+        rom.cabecalho.mapper,
+        ines::nome_mapper(rom.cabecalho.mapper),
+        rom.cabecalho.tamanho_prg / 1024,
+        rom.cabecalho.tamanho_chr / 1024,
+        rom.cabecalho.espelhamento
+    );
+    println!("{}", resolvido.relatorio());
+    println!(
+        "{}: {}",
+        if ingles() { "effective mirroring" } else { "espelhamento efetivo" },
+        resolvido.perfil.espelhamento.resolver(&rom)
+    );
+    Ok(())
+}
+
+/// Exporta o perfil resolvido como arquivo .perfil editavel.
+fn exportar_perfil(caminho: &str, saida: &str, opcoes: &OpcoesPerfil) -> Result<(), String> {
+    let rom = ler_rom(caminho)?;
+    let resolvido = opcoes.resolver(&rom)?;
+    fs::write(saida, resolvido.exportar())
+        .map_err(|erro| format!("nao consegui escrever {saida}: {erro}"))?;
+    println!("perfil exportado para {saida}:");
+    println!("{}", resolvido.relatorio());
+    Ok(())
 }
 
 /// Caminho da maquina semantica (etapa 3): oraculo executa o roteiro,
@@ -448,6 +596,7 @@ fn construir_com(
     saida: &str,
     sobrescrever: bool,
     semantica: bool,
+    opcoes: &OpcoesPerfil,
 ) -> Result<(), String> {
     if !saida.to_lowercase().ends_with(".gbc") {
         return Err(format!("a saida precisa terminar em .gbc: {saida}"));
@@ -458,28 +607,41 @@ fn construir_com(
         ));
     }
     let rom = ler_rom(entrada)?;
-    if rom.cabecalho.mapper != 0 {
+    if !semantica && rom.cabecalho.mapper != 0 {
         return Err(format!(
-            "RESULTADO: nao suportado - mapper {} ({}); esta versao so converte mapper 0 (NROM). Nenhum arquivo foi gerado.",
+            "RESULTADO: o tradutor antigo opcode a opcode so aceita mapper 0/NROM; para mapper {} ({}) use --semantica. Nenhum arquivo foi gerado.",
             rom.cabecalho.mapper,
             ines::nome_mapper(rom.cabecalho.mapper)
         ));
     }
+    if semantica {
+        ines::validar_mapper(&rom).map_err(|motivo| {
+            format!("RESULTADO: nao suportado - {motivo}. Nenhum arquivo foi gerado.")
+        })?;
+        if rom.cabecalho.mapper == 1 {
+            return Err(
+                "RESULTADO: mapper 1/MMC1 tem oraculo, descoberta e IR provados (etapa 8), mas a ROM .gbc do MMC1 ainda nao e gerada. Nenhum arquivo foi gerado."
+                    .to_string(),
+            );
+        }
+    }
+    let resolvido = opcoes.resolver(&rom)?;
     let resultado = if semantica {
-        let mut oraculo = semantica::oraculo::Oraculo::novo(&rom)
+        let mut oraculo = semantica::oraculo::Oraculo::novo_com_perfil(&rom, &resolvido)
             .map_err(|erro| format!("RESULTADO: oraculo recusou a ROM - {erro}"))?;
-        let quadros = 1800u64;
+        let quadros = resolvido.perfil.quadros_trace;
         oraculo.executar_quadros(quadros, semantica::roteiro_botoes);
         let trace = oraculo.trace().clone();
         let programa = semantica::ir_semantica::elevar(&rom, Some(&trace))
             .map_err(|erro| format!("RESULTADO: elevacao falhou - {erro}"))?;
-        gerar::gerar_semantico(&rom, &programa, Some((&trace, quadros)))
+        gerar::gerar_semantico_com_perfil(&rom, &programa, Some((&trace, quadros)), &resolvido)
             .map_err(|erro| erro.to_string())?
     } else {
         let descoberta = descobrir::descobrir(&rom).map_err(|erro| {
             format!("RESULTADO: nao suportado - {erro}. Nenhum arquivo foi gerado.")
         })?;
-        gerar::gerar(&rom, &descoberta).map_err(|erro| erro.to_string())?
+        gerar::gerar_com_perfil(&rom, &descoberta, &resolvido)
+            .map_err(|erro| erro.to_string())?
     };
     let temporario = format!("{saida}.tmp-nes2gbc");
     fs::write(&temporario, &resultado.rom_gbc)
@@ -491,26 +653,275 @@ fn construir_com(
     fs::rename(&temporario, saida)
         .map_err(|erro| format!("nao consegui mover {temporario} para {saida}: {erro}"))?;
     println!("{}", resultado.relatorio);
+    let perfil_arquivo = opcoes
+        .escolhido
+        .as_deref()
+        .filter(|nome| nome.ends_with(".perfil"));
+    print!(
+        "{}",
+        rede_cli::problemas_conhecidos_da_rom(entrada, perfil_arquivo)
+    );
     println!("saida: {saida}");
     Ok(())
 }
 
 fn gerar(caminho: &str) -> Result<(), String> {
+    gerar_sintetica(caminho, "nrom")
+}
+
+/// ROMs sinteticas proprias da etapa 8: exercitam troca de banco em
+/// execucao sem nenhum conteudo de jogo comercial.
+fn gerar_sintetica(caminho: &str, tipo: &str) -> Result<(), String> {
     if Path::new(caminho).exists() {
         return Err(format!(
             "{caminho} ja existe; nao sobrescrevo. Escolha outro nome."
         ));
     }
-    fs::write(caminho, gerar_rom_teste())
+    let (bytes, descricao) = match tipo {
+        "uxrom" => (
+            semantica::roms_sinteticas::rom_uxrom(),
+            "UxROM/mapper 2, PRG 64 KiB em 4 bancos, CHR RAM",
+        ),
+        "cnrom" => (
+            semantica::roms_sinteticas::rom_cnrom(),
+            "CNROM/mapper 3, PRG 32 KiB, CHR ROM 32 KiB em 4 bancos",
+        ),
+        "enfase" => (
+            semantica::roms_sinteticas::rom_enfase(),
+            "NROM/mapper 0, PRG 32 KiB, CHR ROM 8 KiB, enfase/cinza do $2001 alternando",
+        ),
+        "mmc1" => (
+            semantica::roms_sinteticas::rom_mmc1(),
+            "MMC1/mapper 1, PRG 64 KiB, CHR ROM 16 KiB (so oraculo/IR; sem .gbc nesta etapa)",
+        ),
+        _ => (gerar_rom_teste(), "NROM 32 KiB"),
+    };
+    fs::write(caminho, bytes)
         .map_err(|erro| format!("nao consegui escrever {caminho}: {erro}"))?;
-    println!("ROM sintetica escrita em {caminho} (NROM 32 KiB, sem conteudo de jogo)");
+    println!("ROM sintetica escrita em {caminho} ({descricao}, sem conteudo de jogo)");
+    Ok(())
+}
+
+/// Treina as frentes do currículo da rede neural (etapa 14) e
+/// imprime os números medidos: precisão held-out por família contra
+/// a regra determinística, cobertura e precisão acima do limiar de
+/// confiança. Corpus sintético gerado no PC; a rede propõe, a prova
+/// determinística dispõe — nada aqui entra numa ROM.
+fn mostrar_rede() -> Result<(), String> {
+    println!("rede neural local - curriculo (etapas 14-15)");
+    println!("corpus sintetico deterministico, held-out por familia;");
+    println!("a rede propoe, a prova deterministica dispoe.");
+    for relatorio in rede_neural::curriculo::relatorios_etapa14() {
+        println!(
+            "  rede.{}: treino {} held-out {} precisao {:.1}% (regra {:.1}%) cobertura-confianca {:.1}% precisao-aceitos {:.1}%",
+            relatorio.frente.nome(),
+            relatorio.treino,
+            relatorio.held_out,
+            relatorio.precisao_held_out * 100.0,
+            relatorio.precisao_regra_held_out * 100.0,
+            relatorio.cobertura_confianca * 100.0,
+            relatorio.precisao_aceitos * 100.0,
+        );
+    }
+    for relatorio in rede_neural::curriculo::relatorios_etapa15_novas() {
+        println!(
+            "  rede.{}: treino {} held-out {} precisao {:.1}% (regra {:.1}%) cobertura-confianca {:.1}% precisao-aceitos {:.1}%",
+            relatorio.frente.nome(),
+            relatorio.treino,
+            relatorio.held_out,
+            relatorio.precisao_held_out * 100.0,
+            relatorio.precisao_regra_held_out * 100.0,
+            relatorio.cobertura_confianca * 100.0,
+            relatorio.precisao_aceitos * 100.0,
+        );
+    }
+    println!("  classificar nao e materializar: frentes novas nao geram codigo nem suporte de mapper");
+    println!("  corpus de traces reais: nes2gbc rede trace <rom.nes>");
+    println!("  autotreino por ROM: nes2gbc rede treinar <rom.nes> [--perfil <arquivo.perfil>]");
+    let padroes = rede_neural::relatorio_classificador_etapa12();
+    println!(
+        "  padroes (etapa 12): held-out {} precisao {:.1}% (regra {:.1}%)",
+        padroes.held_out,
+        padroes.precisao_held_out * 100.0,
+        padroes.precisao_regra_held_out * 100.0,
+    );
+    Ok(())
+}
+
+
+/// Comandos `rede`/`relato` da etapa 15 (contrato com a GUI em
+/// docs/rede-neural-curriculo.md). Opcoes em ordem livre.
+fn executar_rede_relato(argumentos: &[String]) -> Result<(), String> {
+    let mut posicionais: Vec<&str> = Vec::new();
+    let mut perfil: Option<String> = None;
+    let mut quadros: u64 = 1800;
+    let mut categoria: Option<String> = None;
+    let mut descricao: Option<String> = None;
+    let mut momento = String::new();
+    let mut anexo: Option<String> = None;
+    let mut i = 0;
+    while i < argumentos.len() {
+        let arg = argumentos[i].as_str();
+        let mut valor = |nome: &str| -> Result<String, String> {
+            i += 1;
+            argumentos
+                .get(i)
+                .cloned()
+                .ok_or_else(|| format!("{nome} pede um valor"))
+        };
+        match arg {
+            "--perfil" => perfil = Some(valor("--perfil")?),
+            "--quadros" => {
+                quadros = valor("--quadros")?
+                    .parse()
+                    .map_err(|_| "--quadros pede um numero de quadros".to_string())?
+            }
+            "--categoria" => categoria = Some(valor("--categoria")?),
+            "--descricao" | "--descrição" => descricao = Some(valor("--descricao")?),
+            "--momento" | "--cena" => momento = valor("--momento")?,
+            "--anexo" => anexo = Some(valor("--anexo")?),
+            outro if outro.starts_with("--") => {
+                return Err(format!("opcao desconhecida: {outro}\n\n{}", uso()));
+            }
+            posicional => posicionais.push(posicional),
+        }
+        i += 1;
+    }
+    let perfil_ref = perfil.as_deref();
+    let saida = match posicionais.as_slice() {
+        ["rede"] => return mostrar_rede(),
+        ["rede", "treinar", rom] => rede_cli::comando_rede_treinar(rom, perfil_ref, quadros)?,
+        ["rede", "estado", rom] => rede_cli::comando_rede_estado(rom, perfil_ref)?,
+        ["rede", "trace", rom] => rede_cli::comando_rede_trace(rom, quadros)?,
+        ["rede", "exportar", rom, saida] => rede_cli::comando_rede_exportar(rom, saida)?,
+        ["rede", "importar", rom, entrada] => rede_cli::comando_rede_importar(rom, entrada)?,
+        ["rede", "frente", rom, nome, valor] => {
+            let ligada = match *valor {
+                "sim" => true,
+                "nao" => false,
+                outro => return Err(format!("rede frente pede sim ou nao, veio: {outro}")),
+            };
+            rede_cli::comando_rede_frente(rom, perfil_ref, nome, ligada)?
+        }
+        ["relato", "registrar", rom] => rede_cli::comando_relato_registrar(
+            rom,
+            perfil_ref,
+            categoria.as_deref().ok_or("relato registrar pede --categoria <chave>")?,
+            descricao.as_deref().ok_or("relato registrar pede --descricao <texto>")?,
+            &momento,
+            anexo.as_deref(),
+        )?,
+        ["relato", "listar", rom] => rede_cli::comando_relato_listar(rom, perfil_ref)?,
+        ["relato", "estado", rom, id, estado] => rede_cli::comando_relato_estado(
+            rom,
+            perfil_ref,
+            id.parse().map_err(|_| format!("id de relato invalido: {id}"))?,
+            estado,
+        )?,
+        _ => {
+            return Err(format!(
+                "uso: rede treinar|estado|trace <rom.nes> [--perfil <arquivo.perfil>] | rede exportar|importar <rom.nes> <arquivo.perfil> | relato registrar <rom.nes> --categoria <chave> --descricao <texto> [--momento <texto>] [--anexo <arquivo>] | relato listar <rom.nes>\n\n{}",
+                uso()
+            ));
+        }
+    };
+    print!("{saida}");
     Ok(())
 }
 
 fn executar(argumentos: &[String]) -> Result<(), String> {
+    // Comandos com opcoes de perfil: parse flexivel, ordem livre.
+    if argumentos.first().map(String::as_str) == Some("construir") {
+        let mut posicionais: Vec<&str> = Vec::new();
+        let mut sobrescrever = false;
+        let mut semantica = false;
+        let mut opcoes = OpcoesPerfil::default();
+        let mut i = 1;
+        while i < argumentos.len() {
+            match argumentos[i].as_str() {
+                "--sobrescrever" => sobrescrever = true,
+                "--semantica" => semantica = true,
+                "--perfil" => {
+                    i += 1;
+                    opcoes.escolhido = Some(
+                        argumentos
+                            .get(i)
+                            .ok_or("--perfil pede um nome ou arquivo .perfil")?
+                            .clone(),
+                    );
+                }
+                "--ajuste" => {
+                    i += 1;
+                    opcoes.ajustes.push(
+                        argumentos
+                            .get(i)
+                            .ok_or("--ajuste pede chave=valor")?
+                            .clone(),
+                    );
+                }
+                outro if outro.starts_with("--") => {
+                    return Err(format!("opcao desconhecida: {outro}\n\n{}", uso()));
+                }
+                posicional => posicionais.push(posicional),
+            }
+            i += 1;
+        }
+        return match posicionais.as_slice() {
+            [entrada, saida] => construir_com(entrada, saida, sobrescrever, semantica, &opcoes),
+            _ => Err(format!(
+                "construir pede <rom.nes> <saida.gbc>\n\n{}",
+                uso()
+            )),
+        };
+    }
+    if argumentos.first().map(String::as_str) == Some("perfil") {
+        let mut posicionais: Vec<&str> = Vec::new();
+        let mut opcoes = OpcoesPerfil::default();
+        let mut i = 1;
+        while i < argumentos.len() {
+            match argumentos[i].as_str() {
+                "--perfil" => {
+                    i += 1;
+                    opcoes.escolhido = Some(
+                        argumentos
+                            .get(i)
+                            .ok_or("--perfil pede um nome ou arquivo .perfil")?
+                            .clone(),
+                    );
+                }
+                "--ajuste" => {
+                    i += 1;
+                    opcoes.ajustes.push(
+                        argumentos
+                            .get(i)
+                            .ok_or("--ajuste pede chave=valor")?
+                            .clone(),
+                    );
+                }
+                outro if outro.starts_with("--") => {
+                    return Err(format!("opcao desconhecida: {outro}\n\n{}", uso()));
+                }
+                posicional => posicionais.push(posicional),
+            }
+            i += 1;
+        }
+        return match posicionais.as_slice() {
+            [caminho] => mostrar_perfil(caminho, &opcoes),
+            ["exportar", caminho, saida] => exportar_perfil(caminho, saida, &opcoes),
+            _ => Err(format!(
+                "perfil pede <rom.nes> ou exportar <rom.nes> <saida.perfil>\n\n{}",
+                uso()
+            )),
+        };
+    }
+    if argumentos.first().map(String::as_str) == Some("rede")
+        || argumentos.first().map(String::as_str) == Some("relato")
+    {
+        return executar_rede_relato(argumentos);
+    }
     match argumentos {
         [] => {
-            println!("{}", uso());
+            println!("{}", if ingles() { uso_en() } else if espanhol() { uso_es() } else { uso() });
             Ok(())
         }
         [comando] if comando == "versao" || comando == "--versao" || comando == "-V" => {
@@ -518,35 +929,53 @@ fn executar(argumentos: &[String]) -> Result<(), String> {
             Ok(())
         }
         [comando] if comando == "ajuda" || comando == "--help" || comando == "-h" => {
-            println!("{}", uso());
+            println!("{}", if ingles() { uso_en() } else if espanhol() { uso_es() } else { uso() });
             Ok(())
         }
+        [comando] if comando == "rede" => mostrar_rede(),
         [comando, caminho] if comando == "analisar" => analisar(caminho, false),
         [comando, caminho, opcao] if comando == "analisar" && opcao == "--detalhes" => {
             analisar(caminho, true)
         }
         [comando, caminho, endereco] if comando == "explicar" => explicar(caminho, endereco),
         [comando, caminho] if comando == "gerar-rom-teste" => gerar(caminho),
-        [comando, entrada, saida] if comando == "construir" => construir(entrada, saida, false),
-        [comando, entrada, saida, opcao] if comando == "construir" && opcao == "--sobrescrever" => {
-            construir(entrada, saida, true)
+        [comando, caminho] if comando == "gerar-rom-teste-uxrom" => {
+            gerar_sintetica(caminho, "uxrom")
         }
-        [comando, entrada, saida, opcao] if comando == "construir" && opcao == "--semantica" => {
-            construir_com(entrada, saida, false, true)
+        [comando, caminho] if comando == "gerar-rom-teste-cnrom" => {
+            gerar_sintetica(caminho, "cnrom")
         }
-        [comando, entrada, saida, opcao1, opcao2]
-            if comando == "construir"
-                && ((opcao1 == "--semantica" && opcao2 == "--sobrescrever")
-                    || (opcao1 == "--sobrescrever" && opcao2 == "--semantica")) =>
-        {
-            construir_com(entrada, saida, true, true)
+        [comando, caminho] if comando == "gerar-rom-teste-mmc1" => {
+            gerar_sintetica(caminho, "mmc1")
+        }
+        [comando, caminho] if comando == "gerar-rom-teste-enfase" => {
+            gerar_sintetica(caminho, "enfase")
         }
         _ => Err(format!("comando nao reconhecido.\n\n{}", uso())),
     }
 }
 
 fn main() -> ExitCode {
-    let argumentos: Vec<String> = env::args().skip(1).collect();
+    let mut argumentos: Vec<String> = Vec::new();
+    let mut iterador = env::args().skip(1);
+    while let Some(argumento) = iterador.next() {
+        if argumento == "--idioma" {
+            match iterador.next().as_deref() {
+                Some("en") => IDIOMA.store(1, std::sync::atomic::Ordering::Relaxed),
+                Some("es") => IDIOMA.store(2, std::sync::atomic::Ordering::Relaxed),
+                Some("pt") | Some("pt-br") | Some("pt-BR") => {}
+                outro => {
+                    eprintln!(
+                        "erro: --idioma aceita pt, en ou es, veio: {}",
+                        outro.unwrap_or("(nada)")
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            argumentos.push(argumento);
+        }
+    }
     match executar(&argumentos) {
         Ok(()) => ExitCode::SUCCESS,
         Err(mensagem) => {

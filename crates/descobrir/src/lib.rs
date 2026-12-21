@@ -6,12 +6,16 @@
 // modificá-lo sob os termos da GNU General Public License, versão 3,
 // conforme publicada pela Free Software Foundation. Veja o arquivo LICENSE.
 
-//! Descoberta estatica de codigo (marco M1).
+//! Descoberta estatica de codigo.
 //!
-//! Nesta primeira versao so o mapper 0 (NROM, PRG de 16 ou 32 KiB) e
-//! suportado. Isso e proposital: a descoberta precisa saber, para cada
-//! endereco da CPU, qual banco fisico esta mapeado; cada mapper novo entra
-//! com o seu modelo de bancos e os seus testes, nao com um chute generico.
+//! Etapa 8: mappers 0 (NROM), 2 (UxROM), 3 (CNROM) e 1 (MMC1, so
+//! descoberta/oraculo/IR). A identidade do codigo e o [`Local`]
+//! (banco fisico de 16 KiB + endereco da CPU): o mesmo $8000 em bancos
+//! diferentes e codigo diferente. Alvo estatico na janela comutavel
+//! vindo de outro banco e ambiguo por natureza (o banco mapeado so se
+//! sabe executando): a descoberta o segue em todos os bancos
+//! comutaveis (sobre-aproximacao declarada) e o trace do oraculo e a
+//! evidencia autoritativa do que de fato executou.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -115,11 +119,11 @@ impl fmt::Display for Erro {
             Self::MapperNaoSuportado { mapper, nome } => write!(
                 f,
                 "mapper {mapper} ({nome}) ainda nao suportado na descoberta; \
-                 esta versao cobre o mapper 0 (NROM)"
+                 a etapa 8 cobre 0/NROM, 2/UxROM, 3/CNROM e 1/MMC1"
             ),
             Self::TamanhoPrgNaoSuportado { tamanho } => write!(
                 f,
-                "PRG de {tamanho} bytes nao suportada no NROM (esperado 16384 ou 32768)"
+                "tamanho nao suportado para o mapper: {tamanho} bytes de PRG"
             ),
             Self::EnderecoForaDaRom(endereco) => {
                 write!(f, "endereco ${endereco:04X} esta fora da PRG ROM")
@@ -132,33 +136,109 @@ impl fmt::Display for Erro {
 impl std::error::Error for Erro {}
 
 fn validar(rom: &Rom) -> Result<(), Erro> {
-    if rom.cabecalho.mapper != 0 {
+    if !matches!(rom.cabecalho.mapper, 0 | 1 | 2 | 3) {
         return Err(Erro::MapperNaoSuportado {
             mapper: rom.cabecalho.mapper,
             nome: ines::nome_mapper(rom.cabecalho.mapper),
         });
     }
-    if rom.prg.len() != 16 * 1024 && rom.prg.len() != 32 * 1024 {
-        return Err(Erro::TamanhoPrgNaoSuportado { tamanho: rom.prg.len() });
-    }
-    Ok(())
+    ines::validar_mapper(rom).map_err(|_| Erro::TamanhoPrgNaoSuportado {
+        tamanho: rom.prg.len(),
+    })
 }
 
-/// Converte um endereco da CPU no local fisico canonico.
-/// No NROM de 16 KiB, $8000-$BFFF e espelho de $C000-$FFFF: canonizamos para
-/// a janela alta, para o mesmo byte nao ser contado duas vezes.
+/// Ultimo banco fisico de PRG (o fixo em $C000 no UxROM e no MMC1 em
+/// modo fixo-alto, o estado de reset do MMC1).
+pub fn ultimo_banco(rom: &Rom) -> u16 {
+    (ines::bancos_prg_16k(rom).max(1) - 1) as u16
+}
+
+/// Converte um endereco da CPU no local fisico canonico quando ele e
+/// inequivoco: NROM/CNROM de 16 KiB espelham $8000-$BFFF em
+/// $C000-$FFFF (canonizamos para a janela alta); janela fixa $C000 do
+/// UxROM/MMC1 e o ultimo banco. Janela comutavel devolve o banco 0
+/// como representante — quem precisa de todos usa
+/// [`locais_de_endereco`]; quem executa usa o banco do trace.
 pub fn local_de_endereco(rom: &Rom, endereco: u16) -> Option<Local> {
+    locais_de_endereco(rom, endereco).into_iter().next()
+}
+
+/// Todos os locais fisicos que um endereco da CPU pode ser, dado o
+/// mapper. Janela comutavel do UxROM: todos os bancos menos o fixo.
+/// MMC1: os modos movem as duas janelas, entao qualquer banco pode
+/// estar em qualquer janela (sobre-aproximacao estatica declarada;
+/// o trace diz o que executou de verdade).
+pub fn locais_de_endereco(rom: &Rom, endereco: u16) -> Vec<Local> {
+    if endereco < 0x8000 {
+        return Vec::new();
+    }
+    let bancos = ines::bancos_prg_16k(rom).max(1);
+    match rom.cabecalho.mapper {
+        2 => {
+            if endereco >= 0xc000 {
+                vec![Local { banco: ultimo_banco(rom), endereco }]
+            } else {
+                (0..bancos - 1)
+                    .map(|banco| Local { banco: banco as u16, endereco })
+                    .collect()
+            }
+        }
+        1 => (0..bancos)
+            .map(|banco| Local { banco: banco as u16, endereco })
+            .collect(),
+        _ => {
+            if rom.prg.len() == 16 * 1024 {
+                vec![Local { banco: 0, endereco: endereco | 0x4000 }]
+            } else {
+                vec![Local {
+                    banco: if endereco >= 0xc000 { 1 } else { 0 },
+                    endereco,
+                }]
+            }
+        }
+    }
+}
+
+/// Locais de um alvo de controle vindo de `origem`: alvo na mesma
+/// janela comutavel da origem fica no banco da origem (desvio/chamada
+/// dentro do banco); alvo comutavel vindo do banco fixo e ambiguo e
+/// vai para todos os bancos comutaveis. Troca de banco seguida de
+/// salto para a janela comutavel a partir de dentro dela nao e
+/// resolvivel estaticamente — o trace cobre o executado.
+pub fn locais_de_alvo(rom: &Rom, origem: Local, alvo: u16) -> Vec<Local> {
+    if alvo < 0x8000 {
+        return Vec::new();
+    }
+    if rom.cabecalho.mapper == 2 && alvo < 0xc000 && origem.endereco < 0xc000 {
+        return vec![Local { banco: origem.banco, endereco: alvo }];
+    }
+    if rom.cabecalho.mapper == 1 && origem.endereco >= 0x8000 {
+        // Dentro do MMC1, desvio curto fica na janela/banco correntes;
+        // salto longo pode trocar de modo antes. Sobre-aproxima so
+        // quando o alvo cruza de janela.
+        let mesma_janela = (origem.endereco >= 0xc000) == (alvo >= 0xc000);
+        if mesma_janela {
+            return vec![Local { banco: origem.banco, endereco: alvo }];
+        }
+    }
+    locais_de_endereco(rom, alvo)
+}
+
+/// Local fisico do byte `deslocamento` bytes depois de `local`,
+/// atravessando a fronteira de janela ($BFFF -> $C000 cai no banco
+/// fixo do UxROM; no MMC1 mantem o banco como aproximacao estatica).
+pub fn local_deslocado(rom: &Rom, local: Local, deslocamento: u16) -> Option<Local> {
+    let endereco = local.endereco.checked_add(deslocamento)?;
     if endereco < 0x8000 {
         return None;
     }
-    if rom.prg.len() == 16 * 1024 {
-        Some(Local { banco: 0, endereco: endereco | 0x4000 })
-    } else {
-        Some(Local {
-            banco: if endereco >= 0xc000 { 1 } else { 0 },
-            endereco,
-        })
+    if rom.cabecalho.mapper == 2 && local.endereco < 0xc000 && endereco >= 0xc000 {
+        return Some(Local { banco: ultimo_banco(rom), endereco });
     }
+    if matches!(rom.cabecalho.mapper, 0 | 3) && rom.prg.len() == 16 * 1024 {
+        return Some(Local { banco: 0, endereco: endereco | 0x4000 });
+    }
+    Some(Local { banco: local.banco, endereco })
 }
 
 pub fn deslocamento_prg(local: Local) -> usize {
@@ -169,24 +249,40 @@ fn byte_em(rom: &Rom, local: Local) -> u8 {
     rom.prg[deslocamento_prg(local)]
 }
 
-fn ler_u16(rom: &Rom, endereco: u16) -> Option<u16> {
-    let baixo = local_de_endereco(rom, endereco)?;
-    let alto = local_de_endereco(rom, endereco.wrapping_add(1))?;
+/// Le u16 da PRG no contexto de `origem` (tabela na janela comutavel
+/// le do banco da origem; sem origem, do local canonico).
+fn ler_u16_de(rom: &Rom, origem: Option<Local>, endereco: u16) -> Option<u16> {
+    let locais = match origem {
+        Some(origem) => locais_de_alvo(rom, origem, endereco),
+        None => locais_de_endereco(rom, endereco),
+    };
+    let baixo = *locais.first()?;
+    let alto = local_deslocado(rom, baixo, 1)?;
+    // Bug de pagina do JMP indireto e tratado por quem chama; aqui a
+    // leitura sequencial atravessa a janela pelo local deslocado.
     Some(u16::from_le_bytes([byte_em(rom, baixo), byte_em(rom, alto)]))
 }
 
 pub fn instrucao_em(rom: &Rom, endereco: u16) -> Result<(Local, Instrucao), Erro> {
     validar(rom)?;
     let local = local_de_endereco(rom, endereco).ok_or(Erro::EnderecoForaDaRom(endereco))?;
+    Ok((local, instrucao_em_local(rom, local)?))
+}
+
+/// Decodifica a instrucao num local fisico exato (banco + endereco).
+pub fn instrucao_em_local(rom: &Rom, local: Local) -> Result<Instrucao, Erro> {
+    validar(rom)?;
+    if local.endereco < 0x8000 {
+        return Err(Erro::EnderecoForaDaRom(local.endereco));
+    }
     let mut bytes = Vec::with_capacity(3);
     for i in 0..3u16 {
-        match local_de_endereco(rom, local.endereco.wrapping_add(i)) {
+        match local_deslocado(rom, local, i) {
             Some(l) => bytes.push(byte_em(rom, l)),
             None => break,
         }
     }
-    let instrucao = mos6502::decodificar(&bytes).map_err(Erro::Decodificacao)?;
-    Ok((local, instrucao))
+    mos6502::decodificar(&bytes).map_err(Erro::Decodificacao)
 }
 
 struct Sucessor {
@@ -198,13 +294,19 @@ struct Sucessor {
 /// esta escrito no ROM e pode ser seguido estaticamente, com o bug de
 /// pagina do 6502 original (o byte alto vem do inicio da mesma pagina).
 /// Ponteiro fora da PRG (RAM/pagina zero) e dinamico: devolve `None`.
-fn alvo_indireto_constante(rom: &Rom, ponteiro: u16) -> Option<u16> {
+fn alvo_indireto_constante_de(rom: &Rom, origem: Option<Local>, ponteiro: u16) -> Option<u16> {
     if ponteiro < 0x8000 {
         return None;
     }
-    let baixo = byte_em(rom, local_de_endereco(rom, ponteiro)?);
+    let locais = match origem {
+        Some(origem) => locais_de_alvo(rom, origem, ponteiro),
+        None => locais_de_endereco(rom, ponteiro),
+    };
+    let baixo_local = *locais.first()?;
+    let baixo = byte_em(rom, baixo_local);
     let endereco_alto = (ponteiro & 0xff00) | (ponteiro.wrapping_add(1) & 0x00ff);
-    let alto = byte_em(rom, local_de_endereco(rom, endereco_alto)?);
+    let alto_local = Local { banco: baixo_local.banco, endereco: endereco_alto };
+    let alto = byte_em(rom, alto_local);
     Some(u16::from_le_bytes([baixo, alto]))
 }
 
@@ -216,7 +318,7 @@ fn sucessores(rom: &Rom, local: Local, instrucao: &Instrucao) -> Vec<Sucessor> {
             if instrucao.modo == ModoEndereco::Indireto {
                 vec![Sucessor {
                     tipo: TipoAresta::Salto,
-                    alvo_cpu: alvo_indireto_constante(rom, instrucao.operando),
+                    alvo_cpu: alvo_indireto_constante_de(rom, Some(local), instrucao.operando),
                 }]
             } else {
                 vec![Sucessor { tipo: TipoAresta::Salto, alvo_cpu: Some(instrucao.operando) }]
@@ -257,7 +359,15 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
     let mut fila: BTreeSet<Local> = BTreeSet::new();
 
     for (nome, vetor) in [("NMI", 0xfffa), ("RESET", 0xfffc), ("IRQ/BRK", 0xfffe)] {
-        match ler_u16(rom, vetor).and_then(|alvo| local_de_endereco(rom, alvo).map(|l| (alvo, l))) {
+        // Vetores vivem no banco fixo/ultimo (UxROM, MMC1 em reset).
+        let origem_vetor = Local { banco: ultimo_banco(rom), endereco: vetor };
+        let alvo_vetor = ler_u16_de(rom, Some(origem_vetor), vetor);
+        match alvo_vetor.and_then(|alvo| {
+            locais_de_alvo(rom, origem_vetor, alvo)
+                .into_iter()
+                .next()
+                .map(|l| (alvo, l))
+        }) {
             Some((_, local)) => {
                 resultado.entradas.push((nome, local));
                 fila.insert(local);
@@ -288,8 +398,8 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
             continue;
         }
 
-        let (_, instrucao) = match instrucao_em(rom, local.endereco) {
-            Ok(par) => par,
+        let instrucao = match instrucao_em_local(rom, local) {
+            Ok(instrucao) => instrucao,
             Err(erro) => {
                 resultado
                     .avisos
@@ -299,7 +409,7 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
         };
 
         for i in 0..instrucao.tamanho as u16 {
-            if let Some(parte) = local_de_endereco(rom, local.endereco.wrapping_add(i)) {
+            if let Some(parte) = local_deslocado(rom, local, i) {
                 resultado.bytes_codigo.insert(deslocamento_prg(parte));
             }
         }
@@ -307,7 +417,7 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
 
         if instrucao.mnemonico == Mnemonico::Jmp
             && instrucao.modo == ModoEndereco::Indireto
-            && alvo_indireto_constante(rom, instrucao.operando).is_none()
+            && alvo_indireto_constante_de(rom, Some(local), instrucao.operando).is_none()
         {
             resultado.saltos_indiretos_nao_resolvidos.insert(local);
         }
@@ -319,8 +429,20 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
 
         for sucessor in sucessores(rom, local, &instrucao) {
             match sucessor.alvo_cpu {
-                Some(alvo) => match local_de_endereco(rom, alvo) {
-                    Some(destino) => {
+                Some(alvo) => {
+                    // Sequencia atravessa a janela pelo local fisico;
+                    // controle usa locais_de_alvo (ambiguo = todos os
+                    // bancos comutaveis, sobre-aproximacao declarada).
+                    let destinos = if sucessor.tipo == TipoAresta::Sequencia {
+                        let desloc = alvo.wrapping_sub(local.endereco);
+                        local_deslocado(rom, local, desloc).into_iter().collect::<Vec<_>>()
+                    } else {
+                        locais_de_alvo(rom, local, alvo)
+                    };
+                    if destinos.is_empty() {
+                        resultado.alvos_fora_da_rom.insert((local, alvo));
+                    }
+                    for destino in destinos {
                         if sucessor.tipo == TipoAresta::Chamada {
                             resultado.funcoes.insert(destino);
                         }
@@ -328,10 +450,7 @@ pub fn descobrir(rom: &Rom) -> Result<Descoberta, Erro> {
                             fila.insert(destino);
                         }
                     }
-                    None => {
-                        resultado.alvos_fora_da_rom.insert((local, alvo));
-                    }
-                },
+                }
                 None => {
                     if sucessor.tipo != TipoAresta::Salto {
                         resultado.avisos.insert(format!(
@@ -383,7 +502,7 @@ fn seguir_tabela_salto(
     let mut seguidas = 0;
     for indice in 0..256u16 {
         let endereco_entrada = candidato.tabela.wrapping_add(indice * 2);
-        let Some(valor) = ler_u16(rom, endereco_entrada) else {
+        let Some(valor) = ler_u16_de(rom, Some(candidato.local), endereco_entrada) else {
             break;
         };
         let alvo = if candidato.idioma == "truque do RTS" {
@@ -391,15 +510,20 @@ fn seguir_tabela_salto(
         } else {
             valor
         };
-        let Some(destino) = local_de_endereco(rom, alvo) else {
-            break;
-        };
-        if instrucao_em(rom, destino.endereco).is_err() {
+        let destinos = locais_de_alvo(rom, candidato.local, alvo);
+        if destinos.is_empty()
+            || destinos.iter().all(|destino| instrucao_em_local(rom, *destino).is_err())
+        {
             break;
         }
-        resultado.funcoes.insert(destino);
-        if !resultado.instrucoes.contains_key(&destino) {
-            fila.insert(destino);
+        for destino in destinos {
+            if instrucao_em_local(rom, destino).is_err() {
+                continue;
+            }
+            resultado.funcoes.insert(destino);
+            if !resultado.instrucoes.contains_key(&destino) {
+                fila.insert(destino);
+            }
         }
         seguidas += 1;
     }
@@ -574,7 +698,7 @@ fn detectar_tabelas_salto(rom: &Rom, descoberta: &Descoberta) -> Vec<CandidatoTa
                 && d.operando == zp.wrapping_add(1)
                 && salto == Some(despachante.endereco)
             {
-                if let Some(tabela) = ler_u16(rom, a.operando) {
+                if let Some(tabela) = ler_u16_de(rom, Some(locais[i]), a.operando) {
                     candidatos.push(CandidatoTabelaSalto {
                         local: locais[i],
                         tabela,
@@ -599,12 +723,11 @@ fn montar_blocos(rom: &Rom, descoberta: &Descoberta) -> Vec<Bloco> {
             if !abre_bloco {
                 continue;
             }
-            if let Some(destino) = sucessor
-                .alvo_cpu
-                .and_then(|alvo| local_de_endereco(rom, alvo))
-            {
-                if descoberta.instrucoes.contains_key(&destino) {
-                    lideres.insert(destino);
+            if let Some(alvo) = sucessor.alvo_cpu {
+                for destino in locais_de_alvo(rom, *local, alvo) {
+                    if descoberta.instrucoes.contains_key(&destino) {
+                        lideres.insert(destino);
+                    }
                 }
             }
         }
@@ -614,8 +737,8 @@ fn montar_blocos(rom: &Rom, descoberta: &Descoberta) -> Vec<Bloco> {
     let mut anterior: Option<(Local, Instrucao)> = None;
     for (local, instrucao) in &descoberta.instrucoes {
         let contiguo = anterior.is_some_and(|(local_anterior, instrucao_anterior)| {
-            local_anterior.banco == local.banco
-                && local_anterior.endereco + instrucao_anterior.tamanho as u16 == local.endereco
+            local_deslocado(rom, local_anterior, instrucao_anterior.tamanho as u16)
+                == Some(*local)
         });
         if !contiguo || lideres.contains(local) || blocos.is_empty() {
             blocos.push(Bloco {
@@ -633,14 +756,19 @@ fn montar_blocos(rom: &Rom, descoberta: &Descoberta) -> Vec<Bloco> {
         let instrucao = descoberta.instrucoes[&ultimo];
         let mut vistos = BTreeSet::new();
         for sucessor in sucessores(rom, ultimo, &instrucao) {
-            if let Some(destino) = sucessor
-                .alvo_cpu
-                .and_then(|alvo| local_de_endereco(rom, alvo))
-            {
-                if descoberta.instrucoes.contains_key(&destino)
-                    && vistos.insert((sucessor.tipo, destino))
-                {
-                    bloco.sucessores.push((sucessor.tipo, destino));
+            if let Some(alvo) = sucessor.alvo_cpu {
+                let destinos = if sucessor.tipo == TipoAresta::Sequencia {
+                    let desloc = alvo.wrapping_sub(ultimo.endereco);
+                    local_deslocado(rom, ultimo, desloc).into_iter().collect::<Vec<_>>()
+                } else {
+                    locais_de_alvo(rom, ultimo, alvo)
+                };
+                for destino in destinos {
+                    if descoberta.instrucoes.contains_key(&destino)
+                        && vistos.insert((sucessor.tipo, destino))
+                    {
+                        bloco.sucessores.push((sucessor.tipo, destino));
+                    }
                 }
             }
         }
